@@ -54,7 +54,18 @@ class ViewSmokeTests(TestCase):
         self.client.force_login(self.resident)
         resp = self.client.get('/risk/recheck/')
         self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.context['data_error'])
+        self.assertEqual(resp.context['events'][0]['note'], '提醒')
+        self.assertContains(resp, '提醒')
         self.assertTrue(RecheckTask.objects.filter(user=self.resident).exists())
+
+    @mock.patch('risk_core.current_state', side_effect=RuntimeError('db down'))
+    def test_recheck_center_data_error_shows_warning(self, _patched):
+        self.client.force_login(self.resident)
+        resp = self.client.get('/risk/recheck/')
+        self.assertEqual(resp.status_code, 200)  # 降级而不是 500
+        self.assertTrue(resp.context['data_error'])
+        self.assertContains(resp, '部分数据读取失败')
 
 
 @override_settings(ROOT_URLCONF='tests.urls_test')

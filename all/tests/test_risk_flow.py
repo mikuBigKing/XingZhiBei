@@ -78,8 +78,11 @@ class EcgIngestTests(TestCase):
         self.assertNotEqual(alert.email_note, 'pending')
         self.assertTrue(RecheckEvent.objects.filter(user=self.user, action='escalated').exists())
 
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
     def test_high_alert_is_created_even_during_dnd(self):
-        # 免打扰只影响邮件，不影响站内告警；高风险必须穿透
+        # 免打扰只影响邮件，不影响站内告警；高风险必须穿透免打扰真正发出邮件
+        self.user.email = 'resident_a@example.com'
+        self.user.save(update_fields=['email'])
         AlertSettings.objects.create(user=self.user, email_enabled=True,
                                      dnd_start=time(0, 0), dnd_end=time(23, 59))
         with self.captureOnCommitCallbacks(execute=True):
@@ -87,7 +90,48 @@ class EcgIngestTests(TestCase):
         alert = Alert.objects.filter(user=self.user, category='af_risk').first()
         self.assertIsNotNone(alert)
         self.assertEqual(grading.should_pierce_dnd(grading.LEVEL_HIGH), True)
-        self.assertNotEqual(alert.email_note, 'pending')
+        # force=True 必须绕过 health_core 的 DND 判断（R2 P1：此前 pierce 对邮件零效果）
+        self.assertTrue(alert.email_sent)
+        self.assertEqual(alert.email_note, 'sent')
+
+    def test_scan_recheck_reminds_three_times_then_misses(self):
+        """提醒按 interval 分批、满 3 次才记 missed，并推进下一次复核时间。"""
+        user = User.objects.create_user('resident_remind')
+        risk_core.grade(user, {'p30': 0.15})
+        RecheckTask.objects.filter(user=user).delete()
+        now = timezone.now()
+        risk_core.scan_recheck(now=now)
+        task = RecheckTask.objects.get(user=user, status='pending')
+        task.interval_minutes = 240
+        task.due_at = now - timedelta(hours=13)
+        task.attempts = 0
+        task.save()
+        reminded = [risk_core.scan_recheck(now=now)['reminded'] for _ in range(3)]
+        task.refresh_from_db()
+        self.assertEqual(reminded, [1, 1, 1])
+        self.assertEqual(task.attempts, 3)
+        self.assertEqual(task.status, 'pending')
+        self.assertEqual(RecheckEvent.objects.filter(task=task, action='reminded').count(), 4)
+        missed = risk_core.scan_recheck(now=now)
+        self.assertEqual(missed['missed'], 1)
+        task.refresh_from_db()
+        self.assertEqual(task.status, 'missed')
+        self.assertTrue(RecheckEvent.objects.filter(task=task, action='missed').exists())
+        state = RiskLevelState.objects.get(user=user)
+        self.assertGreater(state.next_recheck_at, now)
+
+    def test_alert_cap_resets_next_day(self):
+        """每日 3 次上限按本地自然日计：昨天的告警不能吃掉今天的额度。"""
+        for _ in range(3):
+            Alert.objects.create(user=self.user, category='af_risk', level='HIGH',
+                                 title='t', message='m')
+        Alert.objects.filter(user=self.user).update(
+            created_at=timezone.now() - timedelta(days=1))
+        config = risk_core.get_config(refresh=True)
+        alert = risk_core._create_risk_alert(self.user, 'high', '今日告警', '内容',
+                                             force=True, config=config)
+        self.assertIsNotNone(alert)
+        self.assertEqual(Alert.objects.filter(user=self.user, category='af_risk').count(), 4)
 
     def test_reanalyze_requires_owner(self):
         out = risk_core.ingest_ecg(self.user, ecg_samples(regular_rr()), 250, source='manual')
@@ -285,6 +329,29 @@ class RiskAssessmentTests(TestCase):
         self.assertEqual(out['applied'], {'low_interval_days': 3})
         self.assertEqual(risk_core.get_config(refresh=True)['low_interval_days'], 3)
 
+    def test_same_level_assessment_keeps_downgrade_timer(self):
+        """R2-10 集成回归：low->medium->low 不得重开 24 h 降级计时。"""
+        user = User.objects.create_user('resident_timer', password='Test-pass-123')
+        risk_core.update_profile(user, age=45)
+        risk_core.get_config(refresh=True)
+        risk_core.grade(user, {'p30': 0.15})          # medium init
+        state = RiskLevelState.objects.get(user=user)
+        t0 = timezone.now() - timedelta(hours=30)
+        RiskLevelState.objects.filter(user=user).update(
+            set_at=t0, residency_until=t0 + timedelta(hours=24), stable_since=None)
+        first = risk_core.grade(user, {'p30': 0.01})  # 提出 low：记录稳定起点
+        self.assertEqual(first['action'], 'hold')
+        stable = RiskLevelState.objects.get(user=user).stable_since
+        self.assertIsNotNone(stable)
+        # 同级评估不能清空计时
+        risk_core.grade(user, {'p30': 0.15})
+        self.assertEqual(RiskLevelState.objects.get(user=user).stable_since, stable)
+        # 再次低风险：仍不足 24 h，保持 medium 且起点不重开
+        again = risk_core.grade(user, {'p30': 0.01})
+        self.assertEqual(again['action'], 'hold')
+        self.assertEqual(RiskLevelState.objects.get(user=user).level, grading.LEVEL_MEDIUM)
+        self.assertEqual(RiskLevelState.objects.get(user=user).stable_since, stable)
+
 
 class DeviceTokenTests(TestCase):
     def setUp(self):
@@ -385,3 +452,40 @@ class AlertEmailTests(TestCase):
         ok, reason = health_core._send_alert_email(self.user, '标题', '内容', settings_obj)
         self.assertFalse(ok)
         self.assertEqual(reason, 'disabled_console_backend')
+
+
+class OsaTriStateTests(TestCase):
+    """OSA 三态：None=未采集按缺失，False=明确无病史按 0 参与打分。"""
+
+    PROFILE = {'age': 70, 'diabetes_years': 12, 'hba1c': 8.7,
+               'hypertension': True, 'bmi': 28}
+
+    def _features(self, osa):
+        from ecg.risk import build_features
+        profile = dict(self.PROFILE, osa=osa)
+        return build_features({}, profile, {'heart_rate': 72})
+
+    def test_none_is_missing_and_false_participates(self):
+        from ecg.risk import compute_p30
+        model, source = risk_core.risk_model()
+        self.assertIn('risk30_logistic.json', source)
+
+        none_features = self._features(None)
+        false_features = self._features(False)
+        true_features = self._features(True)
+        self.assertIsNone(none_features['osa'])
+        self.assertEqual(false_features['osa'], 0)
+        self.assertEqual(true_features['osa'], 1)
+
+        none_result = compute_p30(none_features, model)
+        false_result = compute_p30(false_features, model)
+        true_result = compute_p30(true_features, model)
+        # None 按缺失处理；False 是明确阴性，进入模型（reference=0，z=0，贡献 0）
+        self.assertIn('osa', none_result['missing_features'])
+        self.assertNotIn('osa', false_result['missing_features'])
+        # True 有可见贡献：p30 必须高于 None/False，且 osa 进入归因列表
+        self.assertGreater(true_result['p30'], false_result['p30'])
+        self.assertGreater(true_result['p30'], none_result['p30'])
+        self.assertIn('osa', [c['feature'] for c in true_result['top_attributions']])
+        # 缺失只影响完整度/区间宽度，不改变 False 与 None 的点估计（z=0 与缺失同值）
+        self.assertEqual(false_result['p30'], none_result['p30'])

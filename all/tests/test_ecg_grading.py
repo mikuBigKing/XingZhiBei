@@ -142,6 +142,33 @@ class TransitionTests(TestCase):
                                  self.now, self.config)
         self.assertFalse(out['reassess'])
 
+    def test_same_level_assessment_keeps_stable_since(self):
+        """同级复核不能清零降级计时（R2-10）：low->medium->low 不应重开 24 h。"""
+        t0 = self.now - timedelta(hours=30)
+        current = {'level': 'medium', 'set_at': t0,
+                   'residency_until': t0 + timedelta(hours=24)}
+        first = grading.transition(current, 'low', self.now, self.config)
+        self.assertEqual(first['action'], 'hold')
+        self.assertIsNotNone(first['stable_since'])
+        back = grading.transition(current, 'medium', self.now, self.config,
+                                  stable_since=first['stable_since'])
+        self.assertEqual(back['action'], 'hold')
+        self.assertEqual(back['stable_since'], first['stable_since'])
+        again = grading.transition(current, 'low', self.now, self.config,
+                                   stable_since=back['stable_since'])
+        self.assertEqual(again['action'], 'hold')
+        self.assertEqual(again['stable_since'], first['stable_since'])
+
+    def test_expired_residency_does_not_downgrade_instantly(self):
+        """residency 过期也不能一跳即降：必须先记录 stable_since 再等 24 h。"""
+        t0 = self.now - timedelta(hours=30)
+        current = {'level': 'medium', 'set_at': t0,
+                   'residency_until': t0 + timedelta(hours=24)}
+        out = grading.transition(current, 'low', self.now, self.config)
+        self.assertEqual(out['action'], 'hold')
+        self.assertEqual(out['level'], 'medium')
+        self.assertEqual(out['stable_since'], self.now)
+
 
 class AlertAndChannelTests(TestCase):
     def setUp(self):

@@ -285,7 +285,13 @@ def current_baseline(user, device_id=None):
 
 
 def set_baseline(user, record):
-    """用一条「质量合格 + 判未见异常」的记录建立新基线（版本自增，保留 5 版）。"""
+    """用一条「质量合格 + 判未见异常」的记录建立新基线（版本自增，保留 5 版）。
+
+    并发约定（R2-02）：先 select_for_update 锁 User 行，把同一用户的「算版本 +
+    切换 is_current + 插入」串行化；万一仍有绕过锁的并发插入撞唯一约束
+    （uniq_ecg_baseline_version / uniq_ecg_baseline_current），回退重试一次，
+    而不是把 IntegrityError 抛给接口层。
+    """
     if record.user_id != user.id:
         raise PermissionError('只能使用本人的心电记录建立基线')
     if record.is_demo:
@@ -293,26 +299,40 @@ def set_baseline(user, record):
     if record.status != 'analyzed' or record.conclusion != 'normal' or record.quality_score < 60:
         return {'ok': False, 'message': '仅质量合格且未见明显节律异常的记录可设为基线'}
 
+    from django.contrib.auth import get_user_model
+
     hrv = (record.metrics or {}).get('hrv') or {}
     morphology = (record.metrics or {}).get('morphology') or []
-    with transaction.atomic():
-        last = (EcgBaseline.objects.select_for_update()
-                .filter(user=user).order_by('-version').first())
-        version = (last.version + 1) if last else 1
-        EcgBaseline.objects.filter(user=user, is_current=True).update(is_current=False)
-        baseline = EcgBaseline.objects.create(
-            user=user, version=version, source_record=record,
-            template=pack_waveform({'morphology': morphology, 'hrv': hrv}),
-            mean_hr=hrv.get('mean_hr'), rr_cv=hrv.get('rr_cv'),
-            rmssd_ms=hrv.get('rmssd_ms'), device_id=record.device_id,
-            is_current=True, replaced_version=last.version if last else None,
-            valid_until=timezone.localdate() + timedelta(days=BASELINE_VALID_DAYS),
-            note='由心电记录 #%s 建立' % record.id,
-        )
-        extra = list(EcgBaseline.objects.filter(user=user)
-                     .order_by('-version').values_list('id', flat=True)[BASELINE_KEEP_VERSIONS:])
-        if extra:
-            EcgBaseline.objects.filter(id__in=extra).delete()
+    baseline = None
+    for attempt in (1, 2):
+        try:
+            with transaction.atomic():
+                # 锁序：User -> EcgBaseline（本模块内唯一同时持这两把锁的路径）
+                get_user_model().objects.select_for_update().get(pk=user.pk)
+                last = (EcgBaseline.objects.select_for_update()
+                        .filter(user=user).order_by('-version').first())
+                version = (last.version + 1) if last else 1
+                EcgBaseline.objects.filter(user=user, is_current=True).update(is_current=False)
+                baseline = EcgBaseline.objects.create(
+                    user=user, version=version, source_record=record,
+                    template=pack_waveform({'morphology': morphology, 'hrv': hrv}),
+                    mean_hr=hrv.get('mean_hr'), rr_cv=hrv.get('rr_cv'),
+                    rmssd_ms=hrv.get('rmssd_ms'), device_id=record.device_id,
+                    is_current=True, replaced_version=last.version if last else None,
+                    valid_until=timezone.localdate() + timedelta(days=BASELINE_VALID_DAYS),
+                    note='由心电记录 #%s 建立' % record.id,
+                )
+                extra = list(EcgBaseline.objects.filter(user=user)
+                             .order_by('-version').values_list('id', flat=True)[BASELINE_KEEP_VERSIONS:])
+                if extra:
+                    EcgBaseline.objects.filter(id__in=extra).delete()
+            break
+        except IntegrityError:
+            if attempt == 2:
+                logger.exception('基线版本冲突（已重试仍失败）user=%s record=%s',
+                                 user.pk, record.pk)
+                return {'ok': False, 'message': '基线版本冲突，请稍后重试'}
+            logger.warning('基线版本冲突，重试一次 user=%s record=%s', user.pk, record.pk)
     return {'ok': True, 'baseline': {'version': baseline.version,
                                      'rr_cv': baseline.rr_cv,
                                      'mean_hr': baseline.mean_hr,
@@ -416,8 +436,12 @@ def _today_alert_count(user):
         user=user, category='af_risk', created_at__date=timezone.localdate()).count()
 
 
-def _dispatch_alert_email(alert_id, title, message, settings, skip_reason=''):
-    """transaction.on_commit 回调：提交后才真正发邮件，回滚则不外发。"""
+def _dispatch_alert_email(alert_id, title, message, settings, skip_reason='', force=False):
+    """transaction.on_commit 回调：提交后才真正发邮件，回滚则不外发。
+
+    force=True（高风险且达到 pierce_dnd_level）时由 health_core 穿透免打扰，
+    但仍受 email_enabled / EMAIL_BACKEND 约束。
+    """
     def _send():
         alert = Alert.objects.filter(pk=alert_id).first()
         if alert is None:
@@ -426,7 +450,8 @@ def _dispatch_alert_email(alert_id, title, message, settings, skip_reason=''):
             Alert.objects.filter(pk=alert_id).update(email_sent=False, email_note=skip_reason)
             return
         try:
-            sent, note = hc._send_alert_email(alert.user, title, message, settings)
+            sent, note = hc._send_alert_email(alert.user, title, message, settings,
+                                              force=force)
         except Exception:
             logger.exception('风险告警邮件发送失败 alert=%s', alert_id)
             sent, note = False, 'failed'
@@ -434,25 +459,47 @@ def _dispatch_alert_email(alert_id, title, message, settings, skip_reason=''):
     return _send
 
 
-def _create_risk_alert(user, level, title, message, pierce=False, config=None):
+def _create_risk_alert(user, level, title, message, force=False, config=None):
+    """创建风险告警；force=True 表示允许穿透免打扰（P1）。
+
+    站内 Alert 一定落库（DND 不影响站内），邮件是否发送交给 health_core 决定。
+    """
     config = config or get_config()
     # 日上限计数与插入在同一持锁事务内完成（调用方已持 RiskLevelState 行锁）
     if not grading.alert_allowed(_today_alert_count(user), config, level):
         return None
     settings = hc.get_alert_settings(user)
-    in_dnd = settings.in_dnd()
     alert = Alert.objects.create(
         user=user, category='af_risk',
         level='HIGH' if level == grading.LEVEL_HIGH else ('MEDIUM' if level == grading.LEVEL_MEDIUM else 'LOW'),
         title=title, message=message, email_sent=False, email_note='pending',
     )
-    skip = 'dnd' if (in_dnd and not pierce) else ''
-    transaction.on_commit(_dispatch_alert_email(alert.id, title, message, settings, skip))
+    transaction.on_commit(_dispatch_alert_email(alert.id, title, message, settings,
+                                               force=force))
     return alert
 
 
+def _medium_quota_left(user, config, day=None):
+    """当日中风险复核任务额度（medium_per_day，默认 3 次/天）。"""
+    day = day or timezone.localdate()
+    used = RecheckTask.objects.filter(
+        user=user, level_at_creation=grading.LEVEL_MEDIUM, created_at__date=day).count()
+    return used < int(config.get('medium_per_day', 3) or 3)
+
+
 def _ensure_recheck_task(user, level, due_at, channels, config):
-    """取消旧待办并新建；必须在持锁事务内调用（避免双 pending）。"""
+    """取消旧待办并新建；必须在持锁事务内调用（避免双 pending）。
+
+    R2-03 锁序：调用方必须先锁 RiskLevelState，再进入这里写 RecheckTask。
+    medium_per_day：中风险每天最多补建 medium_per_day 条复核任务，超额返回
+    None；调用方据此不要推进 next_recheck_at（当天不再反复补建）。
+    """
+    if level == grading.LEVEL_MEDIUM:
+        day = timezone.localdate(due_at) if due_at else None
+        if not _medium_quota_left(user, config, day):
+            logger.info('中风险复核任务达到当日上限 user=%s medium_per_day=%s',
+                        user.pk, config.get('medium_per_day'))
+            return None
     RecheckTask.objects.filter(user=user, status='pending').update(status='cancelled')
     if level == grading.LEVEL_HIGH:
         interval = None
@@ -612,13 +659,14 @@ def grade(user, computed, red_flags=None, weak_evidence=None, ecg_conclusion=Non
 
         if (persist and action in ('init', 'escalate')
                 and decision['level'] == grading.LEVEL_HIGH):
-            pierce = grading.should_pierce_dnd(grading.LEVEL_HIGH, config)
+            # P1：高风险达到 pierce_dnd_level 时穿透免打扰（仍受 email_enabled 约束）
+            force = grading.should_pierce_dnd(decision['level'], config)
             alert = _create_risk_alert(
                 user, grading.LEVEL_HIGH,
                 '房颤风险筛查提示：高风险',
                 f'系统筛查为高风险：{reason}。请立即上传心电并尽快就医复核；'
                 '本提示为筛查结果，不构成诊断。',
-                pierce=pierce, config=config,
+                force=force, config=config,
             )
 
     return {
@@ -643,6 +691,31 @@ def grade(user, computed, red_flags=None, weak_evidence=None, ecg_conclusion=Non
 # --------------------------------------------------------------------------
 # 心电上传与推理
 # --------------------------------------------------------------------------
+ECG_SOURCE_CHOICES = ('device', 'manual', 'api', 'demo')
+
+
+def derive_ecg_source(device_id='', requested=None):
+    """归一化心电来源（R2-04）：客户端原始 source 不直接落库。
+
+    信任边界在接口层：main.py 的 _upload_actor() 已按凭据派生来源
+    （设备令牌校验通过 -> 'device'，Django 会话 -> 'manual'，服务端同步 -> 'api'），
+    且不再接收客户端的 source 字段。本函数只做白名单归一化与兜底：
+
+    - demo 只有服务端代码显式传入才保留（演示数据，客户端无法触发）
+    - 有 device_id 时强制 device（会话上传但带绑定设备号，仍算设备来源）
+    - requested 为 device/api/manual 时原样保留（调用方已完成鉴权派生）
+    - 其余一律降级为 manual
+    """
+    requested = (requested or '').strip().lower()
+    if requested == 'demo':
+        return 'demo'
+    if (device_id or '').strip():
+        return 'device'
+    if requested in ('device', 'api', 'manual'):
+        return requested
+    return 'manual'
+
+
 def ingest_ecg(user, samples, sample_rate, unit='mV', device_id='', sampled_at=None,
                source='manual', duration_s=None, lead_count=1, notes=''):
     """质量门控 -> 推理 -> 基线比对 -> 等级更新 -> 复核任务闭环，返回结果字典。
@@ -650,6 +723,9 @@ def ingest_ecg(user, samples, sample_rate, unit='mV', device_id='', sampled_at=N
     整个写入链路（记录、基线、等级、任务、事件）在同一个事务里完成；告警邮件
     由 _create_risk_alert 注册到 transaction.on_commit，提交后才外发（C1）。
     """
+    # R2-04：source 由服务端派生，客户端传入的 device/manual/api 只在无 device_id
+    # 时作为服务端调用方的声明使用，长度始终落在 EcgRecord.source 的 10 字符内。
+    source = derive_ecg_source(device_id, source)
     if isinstance(samples, (list, tuple)) and len(samples) > MAX_WAVEFORM_SAMPLES:
         return {'ok': False, 'message': f'波形样本数超过上限 {MAX_WAVEFORM_SAMPLES}，请重测',
                 'status': 'rejected', 'record_id': None}
@@ -718,31 +794,41 @@ def ingest_ecg(user, samples, sample_rate, unit='mV', device_id='', sampled_at=N
         if result.get('status') != 'analyzed':
             return payload
 
+        # R2-03 锁序：RiskLevelState -> RecheckTask。先锁状态并把同一实例交给
+        # grade()（grade 不再重复加锁）；旧 pending 任务会被 grade 取消，这里只
+        # 记 id，等 grade 完成后按锁序再取任务行闭环。
+        state = _lock_state(user)
+        previous_pending_id = (RecheckTask.objects
+                               .filter(user=user, status='pending')
+                               .order_by('due_at', 'id')
+                               .values_list('id', flat=True).first())
+
         baseline_note = None
         if baseline is None and record.conclusion == 'normal' and record.quality_score >= 60:
             created = set_baseline(user, record)
             baseline_note = created
 
-        # 先记下上传前的待复核任务：grade() 会取消旧任务并新建升级后的任务，
-        # 这次上传只应闭环「上传前」的那一条，不能把新建的高风险任务立刻完成。
-        previous_pending = (RecheckTask.objects.select_for_update()
-                            .filter(user=user, status='pending').order_by('due_at').first())
         payload['level'] = grade(
             user, {'p30': None}, ecg_conclusion=record.conclusion, source='ecg',
-            config=get_config(),
+            config=get_config(), state=state,
         )
         payload['baseline'] = baseline_note
 
-        if previous_pending:
-            previous_pending.status = 'completed'
-            previous_pending.completed_at = timezone.now()
-            previous_pending.save(update_fields=['status', 'completed_at'])
-            RecheckEvent.objects.create(
-                user=user, task=previous_pending, ecg_record=record, action='uploaded',
-                level_from=previous_pending.level_at_creation,
-                level_to=payload['level']['level'],
-                note='用户按复核节奏上传心电',
-            )
+        if previous_pending_id:
+            previous_pending = (RecheckTask.objects.select_for_update()
+                                .filter(pk=previous_pending_id).first())
+            # grade() 可能已把它置为 cancelled（换新任务），上传闭环应记 completed
+            if (previous_pending is not None
+                    and previous_pending.status in ('pending', 'cancelled')):
+                previous_pending.status = 'completed'
+                previous_pending.completed_at = timezone.now()
+                previous_pending.save(update_fields=['status', 'completed_at'])
+                RecheckEvent.objects.create(
+                    user=user, task=previous_pending, ecg_record=record, action='uploaded',
+                    level_from=previous_pending.level_at_creation,
+                    level_to=payload['level']['level'],
+                    note='用户按复核节奏上传心电',
+                )
         return payload
 
 
@@ -762,6 +848,9 @@ def complete_recheck(task, user=None, action='completed', note='', ecg_record=No
     """完成复核任务；同时推进 next_recheck_at，避免 5 分钟内又被补建。"""
     now = timezone.now()
     with transaction.atomic():
+        # R2-03 锁序：RiskLevelState -> RecheckTask（全模块统一）
+        state = (RiskLevelState.objects.select_for_update()
+                 .filter(user=task.user).first())
         task = RecheckTask.objects.select_for_update().get(pk=task.pk)
         if user is not None and task.user_id != user.id:
             raise PermissionError('只能操作本人的复核任务')
@@ -772,7 +861,6 @@ def complete_recheck(task, user=None, action='completed', note='', ecg_record=No
         task.save(update_fields=['status', 'completed_at'])
 
         config = get_config()
-        state = RiskLevelState.objects.select_for_update().filter(user=task.user).first()
         if state is not None:
             _advance_next_recheck(state, now, config, last_check=task.due_at)
 
@@ -807,14 +895,19 @@ def scan_recheck(now=None, max_reminders=3):
                 continue
             if RecheckTask.objects.filter(user=state.user, status='pending').exists():
                 continue        # 已有待办：由任务自身的 due_at 驱动，不重复补建
-            _ensure_recheck_task(state.user, state.level, state.next_recheck_at,
-                                 grading.channels_for(state.level, config), config)
+            task = _ensure_recheck_task(state.user, state.level, state.next_recheck_at,
+                                        grading.channels_for(state.level, config), config)
+            if task is None:
+                continue        # 当日中风险额度用尽：不推进，等次日再补建
             _advance_next_recheck(state, now, config)
             created += 1
 
     for candidate in (RecheckTask.objects.filter(status='pending', due_at__lte=now)
                       .select_related('user').order_by('due_at')):
         with transaction.atomic():
+            # R2-03 锁序：RiskLevelState -> RecheckTask（与 complete_recheck 一致）
+            state = (RiskLevelState.objects.select_for_update()
+                     .filter(user=candidate.user).first())
             task = RecheckTask.objects.select_for_update().get(pk=candidate.pk)
             if task.status != 'pending' or task.due_at > now:
                 continue
@@ -838,8 +931,6 @@ def scan_recheck(now=None, max_reminders=3):
                     level_from=task.level_at_creation, level_to=task.level_at_creation,
                     note=f'复核任务超过 {max_reminders} 次提醒仍未完成，标记错过',
                 )
-                state = (RiskLevelState.objects.select_for_update()
-                         .filter(user=task.user).first())
                 if state is not None:
                     _advance_next_recheck(state, now, config, last_check=task.due_at)
                 missed += 1
@@ -885,21 +976,35 @@ def revoke_device_token(user, device_id):
 
 
 def resolve_device_token(token, required_scope=None):
-    """校验并解析令牌：未吊销、未过期、用户可用、scopes 覆盖所需权限。"""
+    """校验并解析令牌：未吊销、未过期、用户可用、scopes 覆盖所需权限。
+
+    R2-09：失败原因分状态记日志（不存在 / 已吊销 / 用户停用 / 已过期 /
+    scope 不足），不再全部混成一行「无效」，否则线上无法区分是安全问题
+    （吊销后复用）还是配置问题（主账号停用）。
+    """
     if not token:
         return None
     now = timezone.now()
-    row = (DeviceToken.objects
-           .filter(token_hash=_hash_token(token), revoked_at__isnull=True,
-                   user__is_active=True)
+    row = (DeviceToken.objects.filter(token_hash=_hash_token(token))
            .select_related('user').first())
     if row is None:
+        logger.warning('设备令牌无效：未找到该令牌（token 前缀 %s…）', token[:6])
+        return None
+    if row.revoked_at is not None:
+        logger.warning('设备令牌已吊销：device=%s user=%s revoked_at=%s',
+                       row.device_id, row.user_id, row.revoked_at.isoformat())
+        return None
+    if not row.user.is_active:
+        logger.warning('设备令牌所属用户已停用：device=%s user=%s',
+                       row.device_id, row.user_id)
         return None
     if row.expires_at is not None and row.expires_at <= now:
-        logger.warning('设备令牌已过期 device=%s user=%s', row.device_id, row.user_id)
+        logger.warning('设备令牌已过期：device=%s user=%s expires_at=%s',
+                       row.device_id, row.user_id, row.expires_at.isoformat())
         return None
     if required_scope and required_scope not in (row.scopes or []):
-        logger.warning('设备令牌缺少 scope=%s device=%s', required_scope, row.device_id)
+        logger.warning('设备令牌缺少 scope：需要 %s 实际 %s device=%s',
+                       required_scope, row.scopes, row.device_id)
         return None
     DeviceToken.objects.filter(pk=row.pk).update(last_used_at=now)
     return row.user
@@ -1001,8 +1106,10 @@ def org_risk_board(user, limit=200):
     if membership is None:
         raise PermissionError('仅机构账号可查看看板')
     auth_qs = authorized_residents(membership.org)
-    total = auth_qs.count()
-    auths = list(auth_qs.order_by('resident__username')[:limit])
+    # R2-07：先取全量授权居民（total 用全量）、排序后再截断，避免「按姓名
+    # 截断 200 人」把真正的高风险居民挡在看板外。
+    auths = list(auth_qs.select_related('resident').order_by('resident__username'))
+    total = len(auths)
     ids = [auth.resident_id for auth in auths]
 
     states = {s.user_id: s for s in RiskLevelState.objects.filter(user_id__in=ids)}
@@ -1036,8 +1143,10 @@ def org_risk_board(user, limit=200):
             'unread_alerts': resident['unread_alerts'],
         })
     rows.sort(key=lambda r: (-grading.LEVEL_ORDER.get(r['level'], 0), r['display_name']))
-    return {'org': membership.org.name, 'count': len(rows), 'total': total,
-            'rows': rows, 'generated_at': timezone.now().isoformat()}
+    shown = rows[:limit] if limit and limit > 0 else rows
+    return {'org': membership.org.name, 'count': total, 'total': total,
+            'shown': len(shown), 'rows': shown,
+            'generated_at': timezone.now().isoformat()}
 
 
 # --------------------------------------------------------------------------

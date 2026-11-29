@@ -19,6 +19,9 @@ LEVEL_TEXT = {LEVEL_LOW: '低风险', LEVEL_MEDIUM: '中风险', LEVEL_HIGH: '�
 DEFAULT_CONFIG = {
     'low_interval_days': 7,
     'low_interval_options': [1, 3, 7, 14, 30],
+    # 已弃用：纯函数层没有「当日已复核次数」状态，无法直接执行每日次数上限；
+    # 中风险复核节奏由 medium_min_interval_hours 决定（24 / 间隔 = 每日上限，
+    # 例如 4 h → 最多 6 次/日），该键仅保留以兼容已保存的旧配置，不再影响调度。
     'medium_per_day': 3,
     'medium_min_interval_hours': 4,
     'p30_high': 0.30,
@@ -36,6 +39,8 @@ DEFAULT_CONFIG = {
 }
 
 BOOLEAN_KEYS = ('notify_sms_on_high', 'notify_family_on_high', 'notify_org_on_high')
+# 仍接受并校验（旧配置可能写入），但不参与调度的键。
+DEPRECATED_CONFIG_KEYS = ('medium_per_day',)
 
 RED_FLAGS = {
     'syncope': '晕厥或黑矇',
@@ -285,7 +290,12 @@ def channels_for(level, config=None):
 
 
 def next_check_at(level, now, config=None, last_check=None):
-    """高风险立刻上传（返回 now）；中风险按每日 3 次的最小间隔；低风险按天数。"""
+    """高风险立刻上传（返回 now）；中风险按最小间隔；低风险按天数。
+
+    medium_per_day 已弃用（见 DEFAULT_CONFIG 注释）：每日复核次数由
+    medium_min_interval_hours 间接决定，不再单独读取该键，避免「页面可改、
+    调度无感」的假配置。
+    """
     config = merge_config(config)
     if level == LEVEL_HIGH:
         return now
@@ -309,13 +319,17 @@ def transition(current, proposed, now, config=None, source='model', ecg_positive
       - 红旗或 ECG 阳性：直接升级，不需要连续确认；
       - 其他升级：需连续 N 次同向评估（默认 2 次），方向由 pending_level 记录，
         方向改变时计数归 1；
-      - 降级：需自 stable_since 起稳定满 downgrade_residency_hours（默认 24h）；
-      - 同等级驻留超过 max_same_level_days（14 天）强制重评（reassess=True）。
+      - 降级：必须有显式 stable_since，并自其起稳定满 downgrade_residency_hours
+        （默认 24h）；不再回退 set_at，防止「一跳即降」；
+      - 同等级：保留入参 stable_since（同级评估不清零稳定计时），驻留超过
+        max_same_level_days（14 天）强制重评（reassess=True）。
     """
     config = merge_config(config)
     proposed = proposed if proposed in LEVEL_ORDER else LEVEL_MEDIUM
     hours = config['downgrade_residency_hours']
     streak_value = max(0, int(confirm_streak or 0))
+    # 稳定计时只在「同等级」与「降级等待」之间延续，升级会重新计；同级评估
+    # 不得把它清零（否则夹一次同级复核就要重新等满 24 h，降级永远推迟）。
 
     if current is None:
         return {
@@ -369,12 +383,9 @@ def transition(current, proposed, now, config=None, source='model', ecg_positive
 
     # ---- 降级 ----
     if LEVEL_ORDER[proposed] < LEVEL_ORDER[prev]:
+        # 降级只认显式 stable_since：绝不能因为「当前等级的 residency_until 已过」
+        # 就回退到 set_at，否则一次低风险评估就能立即降级，24 h 稳定期失去意义。
         start = stable_since
-        if start is None and prev_residency is not None and now is not None \
-                and prev_residency <= now:
-            # 兼容尚未写入 stable_since 的调用方：当前等级的驻留窗口已经过去，
-            # 说明该等级至少稳定满了 residency 小时，用 set_at 作为稳定起点
-            start = set_at
         if start is None:
             return {
                 'action': 'hold', 'level': prev, 'previous_level': prev,
@@ -417,7 +428,8 @@ def transition(current, proposed, now, config=None, source='model', ecg_positive
         'needs_confirmation': False,
         'note': (f'同等级已满 {config["max_same_level_days"]} 天，强制重评' if overdue
                  else '维持当前等级'),
-        'confirm_streak': 0, 'pending_level': None, 'stable_since': None,
+        # 同级评估保留稳定起点：降级等待不能因为一次同级复核而清零
+        'confirm_streak': 0, 'pending_level': None, 'stable_since': stable_since,
     }
 
 

@@ -76,7 +76,7 @@ npm run dev
 
 | 入口 | 地址 | 说明 |
 |---|---|---|
-| React 血糖预警 | http://127.0.0.1:5173 | 登录后可录入、预测、查看判定依据与告警 |
+| React 血糖预警 | http://127.0.0.1:5173 | 登录后可录入、预测、查看判定依据与告警；**仓库只含构建产物 dist，没有前端源码**，生产由 nginx 的 `/app/` 提供，本地需自备 server.mjs 代理才能起 5173 |
 | Django 主系统 | http://127.0.0.1:8001/ | 首页统计、房颤检测、血糖监测、我的记录、预警中心 |
 | 机构端 | http://127.0.0.1:8001/org/ | 机构工作台、辖区居民、居民健康档案、随访记录、统计报表（仅机构账号） |
 | Django 后台 | http://127.0.0.1:8001/admin/ | 四张表的检索/审计视图 |
@@ -106,6 +106,7 @@ Django `settings.py` 与共享主干 `health_core.py` 都会读取它。
 | `GLUCOSE_INPUT_COOLDOWN` | `300` | 录入节流（秒），`0` 关闭 |
 | `GLUCOSE_ALARM_COOLDOWN` | `1800` | HIGH 告警时间冷却（秒） |
 | `GLUCOSE_ALLOWED_ORIGINS` | `http://127.0.0.1:5173,http://localhost:5173` | CORS 与写请求 Origin 白名单 |
+| `DJANGO_CSRF_TRUSTED_ORIGINS` | `https://8.137.207.209:8443` | 逗号分隔的受信来源，换域名/端口时改这里，不要再改代码 |
 | `RISK_API_BASE` | 空（同源） | 风险中心页面调用 p30 接口的基址：生产留空，走 nginx 同源 `/api/*`；本地跨源调试可设 `http://127.0.0.1:8000`（需 CORS 与 `credentials` 配合） |
 | `DJANGO_DB_ENGINE` | `sqlite` | 设为 `postgresql` 切换生产库，另需 `DJANGO_DB_NAME`（必填）/ `DJANGO_DB_USER` / `DJANGO_DB_PASSWORD` / `DJANGO_DB_HOST` / `DJANGO_DB_PORT` / `DJANGO_DB_CONN_MAX_AGE` |
 
@@ -117,6 +118,8 @@ Django `settings.py` 与共享主干 `health_core.py` 都会读取它。
 
 **静态敏感字段加密**（阶段5）：`VisitRecord.content`（随访内容）经 `EncryptedTextField` 透明加密——
 密钥来自 `DJANGO_FIELD_ENCRYPTION_KEY`（`python all/manage.py genfieldkey` 生成）。
+**首次部署顺序**：先 `genfieldkey` 写入 `shared/.env` → 再 `migrate` → 再起服务；
+`genfieldkey` / `migrate` / `collectstatic` / `test` 等引导命令豁免 `apps.ready()` 的密钥自检，避免"没有密钥就生成不了密钥"的死锁。
 `DEBUG=0` 时未配置该密钥会**拒绝启动**（避免波形/病历明文入库）；`DEBUG=1` 下明文兼容、历史明文仍可读。
 加密字段不可做数据库内容检索。
 
@@ -203,7 +206,7 @@ Windows 下 `npm run build` 需要 `lightningcss-win32-x64-msvc` 原生绑定；
 | ~~机构端~~ | 已上线 MVP（阶段4）：机构工作台 / 辖区居民 / 健康档案 / 随访 / 统计报表，按居民授权隔离；Django Admin 仅作运维审计 |
 | 生产部署 | 前端 `dist/` 与 Django 静态资源尚无统一反向代理；未用 gunicorn/whitenoise |
 | 数据 | SQLite 与演示数据不入库（已加 `.gitignore`）；权重已收敛到单一目录并做 SHA-256 校验，但尚无训练→评估→版本发布→回滚的完整流程，也无数据库备份/迁移脚本 |
-| 工程化 | 已有 unittest 用例（all/tests/，118 个，含 FastAPI TestClient 的 20 条 HTTP 用例与 8 条页面用例，运行方式见 11.9）；无 CI 流水线；前端单包 1.35 MB 未做代码分割 |
+| 工程化 | 已有 unittest 用例（all/tests/，138 个，含 FastAPI TestClient 的 28 条 HTTP 用例与 9 条页面用例，运行方式见 11.9）；无 CI 流水线；前端单包 1.35 MB 未做代码分割 |
 | 文档 | 30 分钟房颤预警已按实现口径补齐（第 11 节）；SHAP、机构端描述与历史文档的差异见第 10 节 |
 
 ---
@@ -237,6 +240,8 @@ Windows 下 `npm run build` 需要 `lightningcss-win32-x64-msvc` 原生绑定；
 ```
 
 质量门控不通过（`status=rejected`）只留档、不进推理、不写风险等级，页面提示「请重测」。
+判定是**硬性**的：电极脱落、平线、饱和削顶、基线漂移 >2.5 mV、噪声超限，任一命中即 rejected；
+质量分只用于排序与展示，不能让"扣分后仍 ≥60"的坏波形混进推理。
 
 ### 11.3 数据表（`all/diagnosis/risk_models.py`，迁移 `0008_risk_ecg_30min`）
 
@@ -288,12 +293,13 @@ Windows 下 `npm run build` 需要 `lightningcss-win32-x64-msvc` 原生绑定；
 
 | 级别 | 触发条件（阈值可配） | 动作 | 通道 |
 |---|---|---|---|
-| 高风险 | 心电疑似房颤；或红旗症状；或 p30 ≥ 0.30 且 CHA2DS2-VA ≥ 2 / 近 7 天疑似事件 | 立即上传 + 立即就医，不设间隔 | 站内强提醒 + 短信 + 机构端（可配家属），穿透免打扰 |
+| 高风险 | 心电疑似房颤；或红旗症状；或 p30 ≥ 0.30 且 CHA2DS2-VA ≥ 2 / 近 7 天疑似事件 | 立即上传 + 立即就医，不设间隔 | 站内强提醒 + 短信 + 机构端（可配家属）；`force=True` 绕过免打扰，站内/短信即时送达，邮件同样不被 DND 抑制 |
 | 中风险 | 0.10 ≤ p30 < 0.30；或弱证据；或 CHA2DS2-VA 1–2 且糖尿病病程长 / HbA1c 高 / 血糖波动大 | 每日 3 次，最小间隔 4h | 站内 + 邮件 |
 | 低风险 | p30 < 0.10 且无红旗、无近期事件、CHA2DS2-VA ≤ 1 | 默认每 7 天 1 次（可选 1/3/7/14/30 天） | 站内 + 邮件 |
 
 防抖（`all/ecg/grading.py`）：升级需连续 2 次独立评估同向（红旗或心电阳性可直接升）；
 降级需 24h 稳定且无新事件；同等级超过 14 天强制重评；每人每日告警上限 3 次。
+p30 缺失（血糖样本不足 / 模型不可用）按**中风险**保守处理（`p30_missing`），不落低风险。
 默认值集中在 `RiskConfig`，页面/接口改动即时生效。
 
 ### 11.7 页面

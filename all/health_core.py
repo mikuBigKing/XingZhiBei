@@ -635,15 +635,18 @@ def _warn_console_backend_once(backend):
         )
 
 
-def _send_alert_email(user, title, message, settings):
+def _send_alert_email(user, title, message, settings, force=False):
     """按用户设置发送预警邮件；返回 (是否已发, 备注)。
 
     邮件开关默认关闭；免打扰时段内跳过。SMTP 由 Django settings 配置，
     未配置时使用 console backend（开发环境打印到服务日志）。
+
+    force=True 时穿透免打扰（高风险告警），但**不**绕过 email_enabled 与
+    EMAIL_BACKEND：免打扰只是「别打扰」，不能变成「不发」。
     """
     if not settings.email_enabled:
         return False, 'disabled'
-    if settings.in_dnd():
+    if not force and settings.in_dnd():
         return False, 'dnd'
     # console backend 没有任何真实投递，绝不能把 email_sent 记成 True（假成功）
     from django.conf import settings as dj_settings
@@ -665,7 +668,7 @@ def _send_alert_email(user, title, message, settings):
         return False, 'failed'
 
 
-def create_alert(user, category, title, message):
+def create_alert(user, category, title, message, force=False):
     """创建一条预警：入库（审计 + 预警中心），并按设置尝试邮件触达。
 
     冷却去重由调用方决定（见 maybe_alert_*）；本函数只做"记录 + 触达"，
@@ -673,7 +676,8 @@ def create_alert(user, category, title, message):
     """
     from diagnosis.models import Alert
     settings = get_alert_settings(user)
-    email_sent, email_note = _send_alert_email(user, title, message, settings)
+    email_sent, email_note = _send_alert_email(user, title, message, settings,
+                                              force=force)
     return Alert.objects.create(
         user=user, category=category, level='HIGH',
         title=title, message=message,

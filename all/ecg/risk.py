@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
+from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 MODEL_VERSION = 'risk30-prior-logistic-2026.11-v1'
 
@@ -254,12 +257,27 @@ def _count_hypo_events(points, threshold=3.9, gap_seconds=1800):
     return events
 
 
+def _project_timezone():
+    """项目时区：优先 Django settings.TIME_ZONE，无 Django 时回退 TZ / Asia/Shanghai。
+
+    ecg 包是可独立导入的纯算法层（离线批算、单元测试都不该先配 Django），
+    所以这里不能出现没有兜底的 django 导入。
+    """
+    try:
+        from django.utils import timezone as dj_timezone
+        return dj_timezone.get_current_timezone()
+    except Exception:
+        pass
+    try:
+        return ZoneInfo(os.environ.get('TZ') or 'Asia/Shanghai')
+    except Exception:
+        return timezone.utc
+
+
 def _is_night(now):
-    """按项目时区（Django TIME_ZONE）判断 22:00–06:00，而非服务器本地时区。"""
-    from datetime import datetime, timezone as dt_timezone
-    from django.utils import timezone as dj_timezone
-    moment = datetime.fromtimestamp(float(now), tz=dt_timezone.utc)
-    hour = dj_timezone.localtime(moment).hour
+    """按项目时区判断 22:00–06:00，而不是服务器本地时区。"""
+    moment = datetime.fromtimestamp(float(now), tz=timezone.utc)
+    hour = moment.astimezone(_project_timezone()).hour
     return hour >= 22 or hour < 6
 
 
@@ -325,19 +343,42 @@ def build_features(glucose, profile=None, hr_context=None, baseline=None,
         'diabetes_years': profile.get('diabetes_years'),
         'hba1c': profile.get('hba1c'),
         'cha2ds2_va': cha2ds2_va(profile),
-        'osa': 1 if profile.get('osa') else 0,
+        # 三态：未登记/未问诊 → None（按缺失处理，不参与 logit），不能把「没采集」
+        # 当成「确认无 OSA」；只有明确 False 才计 0。recent_event_7d 是显式布尔
+        # 参数（近 7 天是否有事件），0/1 是它的定义，不是缺失填充。
+        'osa': None if profile.get('osa') is None else (1 if profile.get('osa') else 0),
         'bmi': profile.get('bmi'),
         'recent_event_7d': 1 if recent_event else 0,
         'ecg_irregularity': ecg_irregularity,
     }
 
 
+_P_FLOOR = 1e-6
+
+
+def _sigmoid(x):
+    """数值稳定的 sigmoid：极端 logit 下 exp 不会溢出。"""
+    if x >= 0:
+        z = math.exp(-x) if x < 709.0 else 0.0
+        return 1.0 / (1.0 + z)
+    z = math.exp(x) if x > -709.0 else 0.0
+    return z / (1.0 + z)
+
+
+def _clamp_probability(value):
+    return min(1.0 - _P_FLOOR, max(_P_FLOOR, value))
+
+
 def compute_p30(features, model=None):
-    """计算 p30、贡献度归因与证据等级。"""
+    """计算 p30、贡献度归因与证据等级。
+
+    模型文件缺 reference/scale 的单个特征键时，该特征按缺失处理（而不是按
+    0 参考/1 缩放）：否则模型升级缺键会让 z 静默放大/缩小，权重含义被改变。
+    """
     model = model or DEFAULT_MODEL
-    weights = model['weights']
-    reference = model['reference']
-    scale = model['scale']
+    weights = model.get('weights') or {}
+    reference = model.get('reference') or {}
+    scale = model.get('scale') or {}
     logit = float(model.get('intercept', 0.0))
     contributions = []
     missing = []
@@ -355,8 +396,21 @@ def compute_p30(features, model=None):
             # NaN/inf 会让整条 logit 变成 NaN 或溢出，按缺失处理
             missing.append(name)
             continue
+        ref, sc = reference.get(name), scale.get(name)
+        if ref is None or sc is None:
+            # 缺 reference/scale 无法换算 z，按缺失处理并降证据等级
+            missing.append(name)
+            continue
+        try:
+            ref, sc = float(ref), float(sc)
+        except (TypeError, ValueError):
+            missing.append(name)
+            continue
+        if not math.isfinite(ref) or not math.isfinite(sc) or sc == 0.0:
+            missing.append(name)
+            continue
         value = numeric
-        z = (value - float(reference.get(name, 0.0))) / float(scale.get(name, 1.0) or 1.0)
+        z = (value - ref) / sc
         contribution = float(weights.get(name, 0.0)) * z
         logit += contribution
         contributions.append({
@@ -366,23 +420,44 @@ def compute_p30(features, model=None):
             'direction': 'increase' if contribution > 0 else 'decrease',
         })
 
-    # 极端特征组合会把 logit 推到几百，exp 直接 OverflowError；裁剪到 ±30 后
-    # sigmoid 与 0/1 的差异低于双精度分辨率，数值与语义都不受影响。
-    logit = min(30.0, max(-30.0, logit))
-    p = 1.0 / (1.0 + math.exp(-logit))
-    completeness = _completeness(features)
-    unc = model.get('uncertainty', {})
-    se = float(unc.get('base_se_logit', 0.35)) + \
-        float(unc.get('missing_data_se_logit', 0.6)) * (1.0 - completeness)
-    lo = 1.0 / (1.0 + math.exp(-(logit - 1.96 * se)))
-    hi = 1.0 / (1.0 + math.exp(-(logit + 1.96 * se)))
+    # 极端特征组合会把 logit 推成 ±几百，sigmoid 在未裁剪时会溢出；p30 用裁剪
+    # 到 ±30 的 logit（与 0/1 的差异低于双精度分辨率）。CI 用未裁剪 logit 计算
+    # 真实尾部，再统一裁剪到 [1e-6, 1-1e-6]：既避免 CI 变成 0/1 单点，也保留
+    # 「极端样本区间应更宽」的语义。
+    raw_logit = logit
+    clipped = min(30.0, max(-30.0, raw_logit))
+    p = _sigmoid(clipped)
+    completeness = _completeness(features, model)
+    unc = model.get('uncertainty') or {}
+    try:
+        base_se = float(unc.get('base_se_logit', 0.35))
+    except (TypeError, ValueError):
+        base_se = 0.35
+    try:
+        missing_se = float(unc.get('missing_data_se_logit', 0.6))
+    except (TypeError, ValueError):
+        missing_se = 0.6
+    se = base_se + missing_se * (1.0 - completeness)
+    if not math.isfinite(se) or se < 0:
+        se = 0.35
+    se = min(5.0, se)
+    lo = _sigmoid(raw_logit - 1.96 * se) if math.isfinite(raw_logit) else 0.0
+    hi = _sigmoid(raw_logit + 1.96 * se) if math.isfinite(raw_logit) else 1.0
+    p, lo, hi = _clamp_probability(p), _clamp_probability(lo), _clamp_probability(hi)
+    lo, hi = min(lo, p), max(hi, p)
+    evidence = _evidence_level(completeness)
+    saturated = lo <= _P_FLOOR or hi >= 1.0 - _P_FLOOR
+    if evidence == 'strong' and (saturated or (hi - lo) >= 0.9):
+        # 区间已顶到 [0,1]（或宽到没有信息量）时，不能与「强证据」同时出现：
+        # 完整度再高，模型对极端样本也只是饱和输出，按弱证据标注。
+        evidence = 'weak'
     contributions.sort(key=lambda c: abs(c['contribution']), reverse=True)
     return {
-        'p30': round(p, 4),
-        'ci_low': round(lo, 4),
-        'ci_high': round(hi, 4),
+        'p30': round(p, 6),
+        'ci_low': round(lo, 6),
+        'ci_high': round(hi, 6),
         'ci_method': 'logit-normal-approx',
-        'evidence_level': _evidence_level(completeness),
+        'evidence_level': evidence,
         'data_completeness': completeness,
         'top_attributions': contributions[:3],
         'missing_features': missing,
@@ -392,16 +467,37 @@ def compute_p30(features, model=None):
     }
 
 
-def _completeness(features):
-    # cha2ds2_va 由 build_features 从 profile 计算，恒有值（哪怕 profile 为空也为 0），
-    # 放进核心集会把完整度永久抬高 20%；改用真正可能缺失的字段。
+def _completeness(features, model=None):
+    """核心特征完整度（0–1）。
+
+    - cha2ds2_va 由 profile 计算恒有值，不放进核心集（否则完整度被永久抬高）；
+    - 传入 model 时，reference/scale 缺键的特征也算缺失：模型文件缺键时该特征
+      本来就要按 missing 处理，完整度必须同步下降，证据等级才会跟着降。
+    """
     core = ['glucose_cv', 'tir_24h', 'glucose_mean_30', 'heart_rate', 'age']
-    present = sum(1 for k in core if features.get(k) is not None)
+    reference = (model or {}).get('reference') or {}
+    scale = (model or {}).get('scale') or {}
+    present = 0
+    for key in core:
+        if features.get(key) is None:
+            continue
+        if model is not None:
+            ref, sc = reference.get(key), scale.get(key)
+            if ref is None or sc is None:
+                continue
+            try:
+                if not math.isfinite(float(sc)) or float(sc) == 0.0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+        present += 1
     return round(present / len(core), 3)
 
 
 def _evidence_level(completeness):
-    if completeness >= 0.8:
+    # strong 要求 5/5 核心特征齐全：缺 heart_rate（唯一 ECG 特征）时证据再全
+    # 也不能对外称「强证据」。
+    if completeness >= 0.999:
         return 'strong'
     if completeness >= 0.4:
         return 'weak'

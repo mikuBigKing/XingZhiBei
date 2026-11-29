@@ -34,6 +34,11 @@ class EcgRecordAdmin(admin.ModelAdmin):
         # 记录只能来自设备上传/接口，后台不提供手工造记录入口
         return False
 
+    def has_delete_permission(self, request, obj=None):
+        # 心电记录是筛查证据链的一环（关联基线/任务/告警），
+        # 物理删除会让 RecheckEvent 与审计对不上，后台一律禁止。
+        return False
+
 
 @admin.register(EcgBaseline)
 class EcgBaselineAdmin(admin.ModelAdmin):
@@ -44,6 +49,10 @@ class EcgBaselineAdmin(admin.ModelAdmin):
     ordering = ('-version',)
     readonly_fields = ('template', 'created_at', 'device_id', 'valid_until',
                        'mean_hr', 'rr_cv', 'rmssd_ms', 'replaced_version')
+
+    def has_delete_permission(self, request, obj=None):
+        # 基线由引擎按版本演进，后台删除会让 set_baseline 的版本号断档
+        return False
 
 
 @admin.register(RiskProfile)
@@ -154,3 +163,8 @@ class DeviceTokenAdmin(admin.ModelAdmin):
     list_filter = ('revoked_at',)
     search_fields = ('user__username', 'device_id')
     readonly_fields = ('token_hash', 'created_at', 'expires_at')
+
+    def has_add_permission(self, request):
+        # 令牌必须经 issue_device_token 生成（随机数 + sha256），
+        # 后台手工新增无法产生合法哈希，只会留下永远解不开的脏行。
+        return False

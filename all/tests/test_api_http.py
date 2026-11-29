@@ -173,6 +173,26 @@ class EcgApiTests(ApiTestCase):
         self.assertGreater(len(payload['samples']), 1000)
         self.assertEqual(payload['unit'], 'mV')
 
+    def test_session_upload_derives_manual_source(self):
+        # source 由服务端按上传通道派生：普通会话 = manual，客户端伪造值必须被忽略
+        resp = self.upload(source='demo')
+        self.assertEqual(resp.status_code, 200)
+        record = EcgRecord.objects.get(pk=resp.json()['record_id'])
+        self.assertEqual(record.source, 'manual')
+        self.assertFalse(record.is_demo)
+
+    def test_device_token_upload_derives_device_source(self):
+        issued = risk_core.issue_device_token(self.user, 'api-dev',
+                                              scopes=['ecg:upload'])
+        resp = self.post('/api/ecg/upload', device_token=issued['token'],
+                         json={'samples': ecg_samples(regular_rr()),
+                               'sample_rate': 250, 'device_id': 'api-dev',
+                               'source': 'manual'})
+        self.assertEqual(resp.status_code, 200)
+        record = EcgRecord.objects.get(pk=resp.json()['record_id'])
+        self.assertEqual(record.source, 'device')
+        self.assertEqual(record.device_id, 'api-dev')
+
 
 class RiskApiTests(ApiTestCase):
     def test_current_requires_login(self):
@@ -229,6 +249,25 @@ class RiskApiTests(ApiTestCase):
         self.assertEqual(snapshot.source, 'api')
         self.assertEqual(resp.json()['model']['version'], 'risk30-prior-logistic-2026.11-v1')
 
+    def test_hr_context_type_errors_are_422(self):
+        samples = [{'value': 6.0}]
+        for bad in ('oops', {'heart_rate': 'fast'}, {'rmssd_ms': -1}):
+            with self.subTest(hr_context=bad):
+                resp = self.post('/api/risk/assess', user=self.user,
+                                 json={'samples': samples, 'persist': False,
+                                       'hr_context': bad})
+                self.assertEqual(resp.status_code, 422)
+
+    def test_history_hours_outside_range_is_422(self):
+        for hours in (0, 721):
+            with self.subTest(hours=hours):
+                resp = self.http.get(f'/api/risk/history?hours={hours}',
+                                     cookies=self.login(self.user))
+                self.assertEqual(resp.status_code, 422)
+        ok = self.http.get('/api/risk/history?hours=24',
+                           cookies=self.login(self.user))
+        self.assertEqual(ok.status_code, 200)
+
 
 class RecheckAndBoardApiTests(ApiTestCase):
     def test_recheck_done_of_other_user_is_404(self):
@@ -253,3 +292,60 @@ class RecheckAndBoardApiTests(ApiTestCase):
         rows = resp.json()['rows']
         self.assertEqual([row['resident_id'] for row in rows], [authorized.id])
         self.assertEqual(rows[0]['display_name'], 'a**')
+
+
+class AuthAndCsrfTests(ApiTestCase):
+    """登录会话互通与写接口跨站防护（same_origin_write_guard）。"""
+
+    def test_write_guard_requires_custom_header(self):
+        client = TestClient(api.app)
+        resp = client.post('/api/risk/assess',
+                           json={'samples': [], 'persist': False})
+        self.assertEqual(resp.status_code, 403)
+        self.assertIn('X-Requested-With', resp.json()['detail'])
+        # GET 不受写保护影响，保持原有未登录语义
+        self.assertEqual(client.get('/api/risk/current').status_code, 401)
+
+    def test_write_guard_rejects_foreign_origin(self):
+        client = TestClient(api.app)
+        foreign = dict(WRITE_HEADERS, Origin='https://evil.example')
+        resp = client.post('/api/risk/assess', headers=foreign,
+                           cookies=self.login(self.user),
+                           json={'samples': [], 'persist': False})
+        self.assertEqual(resp.status_code, 403)
+        self.assertIn('来源不在允许列表', resp.json()['detail'])
+        # 同源 Origin 放行（TestClient 的 base_url 即 http://testserver）
+        same = dict(WRITE_HEADERS, Origin='http://testserver')
+        resp = client.post('/api/risk/assess', headers=same,
+                           cookies=self.login(self.user),
+                           json={'samples': [], 'persist': False})
+        self.assertEqual(resp.status_code, 200)
+
+    def test_login_me_logout_flow(self):
+        client = TestClient(api.app)
+        resp = client.post('/auth/login', headers=WRITE_HEADERS,
+                           json={'username': 'api_user',
+                                 'password': 'Test-pass-123'})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['user']['username'], 'api_user')
+        self.assertIn('sessionid', resp.cookies)
+        # 测试库 DEBUG=False 时 cookie 带 Secure，httpx 不会在 http 请求里回传，
+        # 因此显式携带会话值，验证的仍是服务端会话校验语义
+        sid = resp.cookies['sessionid']
+        me = client.get('/auth/me', cookies={'sessionid': sid})
+        self.assertEqual(me.status_code, 200)
+        self.assertEqual(me.json()['user']['username'], 'api_user')
+        self.assertEqual(me.json()['user']['is_staff'], False)
+        out = client.post('/auth/logout', headers=WRITE_HEADERS,
+                          cookies={'sessionid': sid})
+        self.assertEqual(out.status_code, 200)
+        # 会话已删除：旧 cookie 立即失效
+        self.assertEqual(client.get('/auth/me',
+                                    cookies={'sessionid': sid}).status_code, 401)
+
+    def test_login_wrong_password_is_401(self):
+        client = TestClient(api.app)
+        resp = client.post('/auth/login', headers=WRITE_HEADERS,
+                           json={'username': 'api_user', 'password': 'wrong-pass'})
+        self.assertEqual(resp.status_code, 401)
+        self.assertIn('用户名或密码错误', resp.json()['detail'])

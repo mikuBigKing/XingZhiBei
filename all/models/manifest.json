@@ -109,7 +109,7 @@
       "loaded_by": [
         "all/ecg/signal.py"
       ],
-      "required": false,
+      "required": true,
       "version": 1,
       "trained_at": null
     }

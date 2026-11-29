@@ -122,7 +122,8 @@ class RiskProfile(models.Model):
     heart_failure = models.BooleanField(default=False)
     stroke = models.BooleanField(default=False)          # 卒中 / TIA 史
     vascular_disease = models.BooleanField(default=False)
-    osa = models.BooleanField(default=False)             # 阻塞性睡眠呼吸暂停
+    # 三态：None=未登记（不参与打分，按缺失处理）、True/False=已确认
+    osa = models.BooleanField(null=True, blank=True, default=None)
     bmi = models.FloatField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 

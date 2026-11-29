@@ -194,8 +194,12 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # 推理设备由 core.views / health_core 按 torch.cuda.is_available() 自行判断，
 # 这里不再写死 DEVICE（settings 中的同名变量不会被任何模块读取）。
 
+# 反代域名/IP 用逗号分隔覆盖，避免把某台机器的地址硬编码进仓库。
+_DEFAULT_CSRF_ORIGINS = 'https://8.137.207.209:8443'
 CSRF_TRUSTED_ORIGINS = [
-    'https://8.137.207.209:8443',
+    origin.strip()
+    for origin in os.environ.get('DJANGO_CSRF_TRUSTED_ORIGINS', _DEFAULT_CSRF_ORIGINS).split(',')
+    if origin.strip()
 ]
 
 # 风险中心页面调用 FastAPI 的 /api 接口：

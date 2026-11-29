@@ -52,6 +52,11 @@ DEFAULT_RULES = {
         't_guard_max_s': 0.50,
         't_amp_ratio': 0.85,
         't_slope_ratio': 0.55,
+        # 低采样率（100–110 Hz）平滑窗只有 2 个点时，平滑对窄 QRS 的削弱小于对
+        # 宽 T 的削弱，T/R 会被抬到 0.85 以上；此时用半高宽这一形态判据兜底。
+        't_width_min_s': 0.08,
+        't_width_ratio': 1.6,
+        't_width_amp_ratio': 0.95,
     },
     'af_screen': {
         'rr_cv_min': 0.12,
@@ -364,7 +369,10 @@ def quality_gate(signal, sample_rate, rules=None):
         penalties.append(50)
 
     score = max(0, 100 - sum(penalties))
-    ok = score >= qcfg.get('score_min', 60) and 'flatline' not in flags and 'electrode_off' not in flags
+    # 硬性不可用项（电极/平线/饱和/严重漂移/噪声过大）一律不进推理：
+    # 评分只是排序参考，不能让 65 分的漂移波形混过门控去判"正常"。
+    hard_flags = {'flatline', 'electrode_off', 'saturation', 'baseline_wander', 'high_noise'}
+    ok = score >= qcfg.get('score_min', 60) and not (hard_flags & set(flags))
     return {
         'ok': bool(ok),
         'score': int(score),
@@ -454,7 +462,10 @@ def detect_r_peaks(signal, sample_rate, rules=None):
     neg_min = min(centered)
     polarity = 1.0 if abs(pos_max) >= abs(neg_min) else -1.0
     cfg = rules.get('rpeak', {})
-    smoothing = max(3, int(cfg.get('smoothing_ms', 20) * fs / 1000.0))
+    # 平滑窗按采样点四舍五入：旧写法 max(3, int(...)) 在 fs=100 时把 2 点抬到
+    # 3 点（30 ms），对窄 QRS（σ≈8 ms）削弱到 0.64、对宽 T（σ≈50 ms）几乎不
+    # 削弱，等于把 T/R 从 0.60 抬到约 0.89，反而让 T 越过 0.85 的幅值门。
+    smoothing = max(1, int(round(cfg.get('smoothing_ms', 20) * fs / 1000.0)))
     y = moving_average([polarity * v for v in centered], smoothing)
     amp_ref = _percentile(y, 99)
     if amp_ref <= 0.02:
@@ -485,6 +496,9 @@ def detect_r_peaks(signal, sample_rate, rules=None):
     guard_max = float(cfg.get('t_guard_max_s', 0.50))
     amp_ratio_max = float(cfg.get('t_amp_ratio', 0.85))
     slope_ratio_max = float(cfg.get('t_slope_ratio', 0.55))
+    width_min_s = float(cfg.get('t_width_min_s', 0.08))
+    width_ratio_min = float(cfg.get('t_width_ratio', 1.6))
+    width_amp_max = float(cfg.get('t_width_amp_ratio', 0.95))
 
     def slope_at(index):
         lo, hi = max(1, index - 2), min(n - 1, index + 2)
@@ -492,6 +506,19 @@ def detect_r_peaks(signal, sample_rate, rules=None):
         for k in range(lo, hi):
             best = max(best, abs(y[k + 1] - y[k - 1]) * 0.5)
         return best
+
+    def half_width(index):
+        """半高全宽（秒）：T 约 0.10–0.14 s，QRS 只有 0.02–0.07 s。"""
+        peak = y[index]
+        if peak <= 0:
+            return 0.0
+        half = peak * 0.5
+        lo, hi = index, index
+        while lo > 0 and y[lo - 1] > half:
+            lo -= 1
+        while hi < n - 1 and y[hi + 1] > half:
+            hi += 1
+        return (hi - lo + 1) / fs
 
     guarded = []
     for p in candidates:
@@ -502,7 +529,15 @@ def detect_r_peaks(signal, sample_rate, rules=None):
                 amp_ratio = y[p] / max(y[prev], 1e-9)
                 slope_prev = slope_at(prev)
                 slope_ratio = slope_at(p) / slope_prev if slope_prev > 0 else 1.0
-                if amp_ratio < amp_ratio_max and slope_ratio < slope_ratio_max:
+                # 形态兜底：低采样率下 T/R 可能被平滑抬到 0.85 以上（幅值门失效），
+                # 但 T 的半高宽仍是 QRS 的 2–6 倍。要求「幅值仍是次峰 + 半高宽显著
+                # 更宽」，同形态的真 R（即使短 RR）宽度比≈1，不会被误杀。
+                width_like_t = (
+                    amp_ratio < width_amp_max
+                    and half_width(p) >= width_min_s
+                    and half_width(p) >= width_ratio_min * max(half_width(prev), 1e-6)
+                )
+                if amp_ratio < amp_ratio_max and (slope_ratio < slope_ratio_max or width_like_t):
                     continue          # 判为前一搏的 T 波
         guarded.append(p)
 
@@ -595,6 +630,12 @@ def rhythm_screen(metrics, rules=None):
     """规则化的节律筛查（不是训练好的分类器，仅用于筛查提示）。"""
     rules = rules or DEFAULT_RULES
     cfg = rules.get('af_screen', {})
+    # ≥2 s 的长间歇是临床事件，任何「节律看起来规整」的结论都不能抵消它：
+    # 这里直接不出 normal（概率置 None，结论由 analyze 落 inconclusive）。
+    if int(metrics.get('long_pause_count') or 0) > 0:
+        return {'af_probability': None, 'irregular': None,
+                'reason_codes': ['long_pause'],
+                'method': 'rr-irregularity-v1', 'trained': False}
     cv = metrics.get('rr_cv')
     rmssd = metrics.get('rmssd_ms')
     irregular = metrics.get('irregular_beat_ratio')
@@ -727,6 +768,16 @@ def compare_with_baseline(rr_stats, morph, baseline, rules=None):
 # --------------------------------------------------------------------------
 # 6. 完整管线
 # --------------------------------------------------------------------------
+def _empty_metrics(r_peaks=0, hrv=None, screen=None):
+    """拒绝 / 未完成分析时的固定 metrics 结构，调用方无需分支判断键是否存在。"""
+    return {
+        'r_peaks': r_peaks,
+        'hrv': hrv if hrv is not None else {},
+        'rhythm_screen': screen if screen is not None else {},
+        'morphology_dims': 0,
+    }
+
+
 def analyze(samples, sample_rate, unit='mV', duration_s=None, baseline=None,
             rules=None, rules_source='builtin'):
     """执行完整管线，返回可直接入库/回传的结构化结果。
@@ -748,7 +799,7 @@ def analyze(samples, sample_rate, unit='mV', duration_s=None, baseline=None,
         'conclusion': 'inconclusive',
         'af_probability': None,
         'confidence': None,
-        'metrics': {},
+        'metrics': _empty_metrics(),
         'baseline_comparison': None,
         'message': quality['message'],
         'model_status': 'screening_rule_based',
@@ -767,13 +818,18 @@ def analyze(samples, sample_rate, unit='mV', duration_s=None, baseline=None,
     stats = hrv_metrics(rr)
     hr = stats.get('mean_hr')
     hr_range = rules.get('quality', {}).get('rpeak_hr_range', [30, 220])
+    long_pause = int(stats.get('long_pause_count') or 0)
+    if long_pause:
+        # 长间歇是独立的临床事件：即使平均心率正常也必须显式标记，
+        # 否则「3 s 停搏仍报未见异常」会静默放过需要复查的情况。
+        quality['flags'] = list(dict.fromkeys(quality['flags'] + ['long_pause']))
     if len(peaks) < 4 or hr is None or not (hr_range[0] <= hr <= hr_range[1]):
         quality['ok'] = False
         quality['flags'] = list(dict.fromkeys(quality['flags'] + ['low_rpeak_quality']))
         result.update({
             'status': 'rejected', 'quality': quality,
             'message': 'R 峰识别不稳定，请保持静止、贴合电极后重测',
-            'metrics': {'r_peaks': len(peaks), 'hrv': stats},
+            'metrics': _empty_metrics(r_peaks=len(peaks), hrv=stats),
         })
         return result
 
@@ -782,7 +838,9 @@ def analyze(samples, sample_rate, unit='mV', duration_s=None, baseline=None,
     comparison = compare_with_baseline(stats, morph, baseline, rules=rules)
     cfg = rules.get('af_screen', {})
     prob = screen['af_probability']
-    if prob is None:
+    if long_pause:
+        conclusion = 'inconclusive'
+    elif prob is None:
         conclusion = 'inconclusive'
     elif prob >= cfg.get('suspected_threshold', 0.70):
         conclusion = 'suspected_af'
@@ -793,23 +851,22 @@ def analyze(samples, sample_rate, unit='mV', duration_s=None, baseline=None,
     if conclusion == 'normal' and comparison.get('conclusion') == 'changed':
         conclusion = 'inconclusive'
 
+    message = {
+        'normal': '未见明显节律异常（筛查结果，不能替代医生判读）',
+        'inconclusive': '节律特征不典型，建议按提示复核或就医',
+        'suspected_af': '检测到节律不规整（疑似），请尽快由医生判读',
+    }[conclusion]
+    if long_pause:
+        message = (f'检测到 {long_pause} 次长间歇（>2 s），'
+                   '平均心率不能代表节律安全，请尽快复核或就医')
     result.update({
         'status': 'analyzed',
         'conclusion': conclusion,
         'af_probability': prob,
         'confidence': round(0.55 + 0.4 * min(1.0, stats['count'] / 20.0), 3),
-        'metrics': {
-            'r_peaks': len(peaks),
-            'hrv': stats,
-            'rhythm_screen': screen,
-            'morphology_dims': len(morph) if morph else 0,
-        },
+        'metrics': _empty_metrics(r_peaks=len(peaks), hrv=stats, screen=screen),
         'baseline_comparison': comparison,
-        'message': {
-            'normal': '未见明显节律异常（筛查结果，不能替代医生判读）',
-            'inconclusive': '节律特征不典型，建议按提示复核或就医',
-            'suspected_af': '检测到节律不规整（疑似），请尽快由医生判读',
-        }[conclusion],
+        'message': message,
         'storage': {
             'sample_rate': STORAGE_SAMPLE_RATE,
             'waveform': [round(v, 4) for v in resample(filtered, fs, STORAGE_SAMPLE_RATE)],

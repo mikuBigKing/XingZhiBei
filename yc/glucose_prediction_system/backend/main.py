@@ -20,10 +20,10 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from fastapi import FastAPI, Depends, HTTPException, Request, Response
+from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 # ============================================================
 # 挂载 Django 主系统（唯一数据源 / 业务主干）
@@ -470,10 +470,17 @@ def predict(user=Depends(require_user)):
 #   - 所有输出都是「筛查提示」，不返回诊断结论。
 # ============================================================
 import risk_core  # noqa: E402
+from ecg import grading as ecg_grading  # noqa: E402  （配置默认值/校验规则来源）
 from ecg import signal as ecg_signal  # noqa: E402
+
+# 波形硬上限以 risk_core.MAX_WAVEFORM_SAMPLES（120 s × 1000 Hz）为准，
+# 消除「接口允许 200k、核心只收 120k」的双阈值：ECG 取两者较小值，
+# 血糖批次仍用 MAX_BATCH_SAMPLES（200k）。
+ECG_MAX_SAMPLES = min(MAX_BATCH_SAMPLES, risk_core.MAX_WAVEFORM_SAMPLES)
 
 
 def _device_or_session_user(request: Request):
+    """设备令牌优先；没有令牌时回落到 Django 会话。"""
     token = request.headers.get("x-device-token")
     if token:
         user = risk_core.resolve_device_token(token, required_scope="ecg:upload")
@@ -482,6 +489,18 @@ def _device_or_session_user(request: Request):
                                 detail="设备令牌无效、已吊销、已过期或缺少 ecg:upload 权限")
         return user
     return require_user(request)
+
+
+def _upload_actor(request: Request):
+    """返回 (user, source)：来源由服务端派生，绝不信任客户端传值。
+
+    设备令牌校验通过 => device；Django 会话（网页/手工上传）=> manual。
+    EcgRecord.source 的 choices 是 device/manual/api/demo，长度 10，
+    因此这里产生的两个值都在模型约束内。
+    """
+    if not request.headers.get("x-device-token"):
+        return require_user(request), "manual"
+    return _device_or_session_user(request), "device"
 
 
 def _parse_sampled_at(raw):
@@ -543,7 +562,8 @@ class EcgUploadInput(BaseModel):
     sampled_at: str | None = None
     duration_s: float | None = None
     lead_count: int = Field(default=1, ge=1, le=12)
-    source: str = Field(default="manual", max_length=16)
+    # 不接收客户端 source：来源由服务端按凭据派生（见 _upload_actor）。
+    # 客户端若仍传该字段会被 pydantic 忽略，避免伪造 device 来源污染统计。
     notes: str = Field(default="", max_length=200)
 
 
@@ -554,26 +574,26 @@ def ecg_upload(data: EcgUploadInput, request: Request):
     质量不合格也返回 200：记录已落库（status='rejected'），由前端按
     status/ok 提示重测；只有请求本身不合法（单位 / 时间 / 样本数）才 4xx。
     """
-    user = _device_or_session_user(request)
+    user, source = _upload_actor(request)
     _reset_db_connections()
     unit = _normalize_unit(data.unit, _ECG_UNIT_ALIASES, "心电幅值")
-    if isinstance(data.samples, list) and len(data.samples) > MAX_BATCH_SAMPLES:
+    if isinstance(data.samples, list) and len(data.samples) > ECG_MAX_SAMPLES:
         raise HTTPException(
             status_code=400,
-            detail=f"波形样本数超过上限 {MAX_BATCH_SAMPLES}，请重测或分段上传",
+            detail=f"波形样本数超过上限 {ECG_MAX_SAMPLES}，请重测或分段上传",
         )
     try:
         samples = ecg_signal.parse_samples(data.samples)
     except ecg_signal.SignalValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    if len(samples) > MAX_BATCH_SAMPLES:
+    if len(samples) > ECG_MAX_SAMPLES:
         raise HTTPException(
             status_code=400,
-            detail=f"波形样本数超过上限 {MAX_BATCH_SAMPLES}，请重测或分段上传",
+            detail=f"波形样本数超过上限 {ECG_MAX_SAMPLES}，请重测或分段上传",
         )
     result = risk_core.ingest_ecg(
         user, samples, data.sample_rate, unit=unit, device_id=data.device_id,
-        sampled_at=_parse_sampled_at(data.sampled_at), source=data.source,
+        sampled_at=_parse_sampled_at(data.sampled_at), source=source,
         duration_s=data.duration_s, lead_count=data.lead_count, notes=data.notes,
     )
     result.setdefault("disclaimer", DISCLAIMER)
@@ -644,10 +664,30 @@ class RiskSample(BaseModel):
     value: float
 
 
+class HrContextInput(BaseModel):
+    """心率上下文：数值字段在请求层校验，非数值（如 "abc"）直接 422。
+
+    ecg.risk.build_features 只读取 heart_rate / rmssd_ms；若不在这里拦住字符串，
+    float("abc") 会在 risk_core 内部抛 ValueError 变成 500（P2-01）。
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    heart_rate: float | None = Field(default=None, ge=20, le=250)
+    rmssd_ms: float | None = Field(default=None, ge=0, le=5000)
+
+    @field_validator("heart_rate", "rmssd_ms")
+    @classmethod
+    def _finite(cls, value):
+        if value is not None and not math.isfinite(value):
+            raise ValueError("必须是有限数值（不接受 NaN / Infinity）")
+        return value
+
+
 class RiskAssessInput(BaseModel):
     samples: list[RiskSample] | None = Field(default=None, max_length=MAX_BATCH_SAMPLES)
     unit: str = Field(default="mmol/L", max_length=12)
-    hr_context: dict | None = None
+    hr_context: HrContextInput | None = None
     # 红旗 / 弱证据来自客户端，服务端只用已知代码，并限制个数与长度
     # （P2-05 只做防御性处理，是否可信需产品决策）。
     red_flags: list[str] | None = Field(default=None, max_length=20)
@@ -680,7 +720,10 @@ def risk_assess(data: RiskAssessInput, request: Request):
             samples.append((ts, value))
     # persist 必须原样透传：persist=False 时 risk_core.grade 只做纯计算（B7）。
     result = risk_core.assess_risk(
-        user, samples=samples, hr_context=data.hr_context, persist=data.persist,
+        user, samples=samples,
+        hr_context=(data.hr_context.model_dump(exclude_none=True)
+                    if data.hr_context is not None else None),
+        persist=data.persist,
         red_flags=data.red_flags, weak_evidence=data.weak_evidence,
         ecg_conclusion=data.ecg_conclusion, source="api",
     )
@@ -698,10 +741,10 @@ def risk_current(request: Request):
 
 
 @app.get("/api/risk/history")
-def risk_history(request: Request, hours: int = 24):
+def risk_history(request: Request, hours: int = Query(default=24, ge=1, le=720)):
+    """p30 历史点；hours 限制 1..720（30 天），越界由 FastAPI 返回 422。"""
     user = require_user(request)
     _reset_db_connections()
-    hours = max(1, min(hours, 24 * 30))
     return {"status": "success", "hours": hours,
             "points": risk_core.risk_history(user, hours=hours),
             "disclaimer": DISCLAIMER}
@@ -713,6 +756,40 @@ def risk_config_get(request: Request):
     _reset_db_connections()
     return {"status": "success", "config": risk_core.get_config(refresh=True),
             "disclaimer": DISCLAIMER}
+
+
+def _config_error_keys(detail):
+    """从校验错误文本里识别涉及的配置键（区分「请求非法」与「库内历史脏行」）。"""
+    keys = []
+    for part in detail:
+        for key in ecg_grading.DEFAULT_CONFIG:
+            if key in part and key not in keys:
+                keys.append(key)
+                break
+    return keys
+
+
+def _apply_config_with_repair(payload, user):
+    """写入配置；库内历史脏行导致校验失败时，先把该键复位默认值再重试。
+
+    只复位「本次请求没有覆盖」的键：请求自己传了非法值仍然 400，不会静默改写
+    用户提交的值。返回 (result, repaired_keys)。
+    """
+    values = dict(payload)
+    repaired = []
+    for _ in range(3):
+        try:
+            return risk_core.update_config(values, user=user), repaired
+        except ValueError as exc:
+            detail = _split_error_detail(exc)
+            bad = [key for key in _config_error_keys(detail)
+                   if key not in payload and key not in repaired]
+            if not bad:
+                raise
+            for key in bad:
+                values[key] = ecg_grading.DEFAULT_CONFIG[key]
+                repaired.append(key)
+    return risk_core.update_config(values, user=user), repaired
 
 
 def _split_error_detail(exc):
@@ -734,12 +811,19 @@ def risk_config_put(payload: dict, request: Request):
         raise HTTPException(status_code=403, detail="仅管理员可修改风险配置")
     _reset_db_connections()
     try:
-        result = risk_core.update_config(payload, user=user)
+        result, repaired = _apply_config_with_repair(payload, user)
     except ValueError as exc:
         # 契约：值域错误返回 400 + {"detail": [...]}，前端逐条展示；
         # risk_core 抛的是 ValueError("; ".join(errors))，这里拆回列表。
         raise HTTPException(status_code=400, detail=_split_error_detail(exc))
     response = {"status": "success", **result}
+    if repaired:
+        # 只把用户显式提交的键算作 applied，修复项单独列出，便于审计。
+        response["applied"] = {key: value for key, value in result.get("applied", {}).items()
+                              if key in payload}
+        response["repaired"] = sorted(repaired)
+        response["message"] = ("检测到历史非法配置并已复位为默认值："
+                              + ", ".join(sorted(repaired)))
     response.setdefault("disclaimer", DISCLAIMER)
     return response
 

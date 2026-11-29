@@ -28,6 +28,10 @@ cryptography>=42.0  # 静态敏感字段加密（阶段5，Fernet）
 # （精度略降但不会崩溃）。生产建议固定安装，版本上限 2.0 以避开大版本 API 变动。
 scipy>=1.11,<2.0
 
+# --- 测试（不参与生产运行）---
+# all/tests/test_api_http.py 用 FastAPI TestClient，需要 httpx。
+httpx>=0.27
+
 # --- 可选：生产部署 ---
 # gunicorn>=22.0        # Linux 下替代 runserver
 # python-multipart>=0.0.9  # FastAPI 文件上传场景

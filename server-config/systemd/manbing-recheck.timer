@@ -1,6 +1,6 @@
 [Unit]
 Description=每 5 分钟触发一次房颤风险复核扫描
-Documentation=file:///srv/manbing/current/README.md
+Documentation=file:///srv/manbing/releases/current/README.md
 
 [Timer]
 # 开机 2 分钟后起第一次，之后每 5 分钟一次。

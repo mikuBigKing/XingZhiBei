@@ -27,8 +27,8 @@
                             <span class="badge bg-{% if row.level == 'high' %}danger{% elif row.level == 'medium' %}warning text-dark{% else %}success{% endif %}">{{ row.level_text }}</span>
                         </td>
                         <td class="tau">{% if row.p30 is not None %}{{ row.p30|floatformat:3 }}{% else %}—{% endif %}</td>
-                        <td class="small">{{ row.assessed_at|default:'—' }}</td>
-                        <td class="small">{{ row.next_recheck_at|default:'—' }}</td>
+                        <td class="small">{{ row.assessed_at|date:'Y-m-d H:i'|default:'—' }}</td>
+                        <td class="small">{{ row.next_recheck_at|date:'Y-m-d H:i'|default:'—' }}</td>
                         <td class="small text-muted">{{ row.reason|default:'—' }}</td>
                         <td>{% if row.unread_alerts %}<span class="badge bg-danger">{{ row.unread_alerts }}</span>{% else %}0{% endif %}</td>
                     </tr>

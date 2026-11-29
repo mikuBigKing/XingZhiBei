@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """心电信号管线测试：解析/校验、存储重采样、真实规则文件加载、T 波误判回归。"""
 import json
+import math
 import os
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -171,6 +173,83 @@ class PipelineTests(unittest.TestCase):
                     self.assertEqual(result['conclusion'], 'normal')
                     self.assertEqual(result['metrics']['hrv']['count'], expected_intervals)
                     self.assertLess(result['metrics']['hrv']['rr_cv'], 0.10)
+
+    def test_narrow_qrs_at_100_and_110hz_counts_true_beats(self):
+        """100/110 Hz 下 20 ms 平滑窗只剩 2 点，T/R 被抬高，必须靠半高宽判据区分 T 波。
+
+        回归 R2-01：窄 QRS（sigma 8 ms）+ T/R 0.60 时旧实现把 T 波计成 R 峰，
+        27 个真实心搏被数成 54 个峰并判 suspected_af。
+        """
+        rng = random.Random(3)
+        rr = [60 / 55 + rng.uniform(-0.04, 0.04) for _ in range(27)]
+        for fs in (100, 110):
+            with self.subTest(fs=fs):
+                samples = ecg_samples(rr, fs=fs, qrs_width=0.008, t_amp=0.60,
+                                      t_offset=0.36, t_width=0.05, noise=0.004)
+                result = self._analyze(samples, fs=fs)
+                self.assertEqual(result['status'], 'analyzed')
+                self.assertEqual(result['metrics']['r_peaks'], 27)
+                self.assertEqual(result['conclusion'], 'normal')
+                self.assertLess(result['af_probability'], 0.40)
+                self.assertNotIn('long_pause', result['quality']['flags'])
+
+    def test_three_second_pause_is_inconclusive(self):
+        """3 s 停搏不能报「未见异常」：必须 inconclusive + long_pause 标记。"""
+        rr = [0.8] * 6 + [3.0] + [0.8] * 5
+        result = self._analyze(ecg_samples(rr, fs=250, noise=0.006))
+        self.assertEqual(result['status'], 'analyzed')
+        self.assertEqual(result['metrics']['hrv']['long_pause_count'], 1)
+        self.assertIn('long_pause', result['quality']['flags'])
+        self.assertEqual(result['conclusion'], 'inconclusive')
+        self.assertIn('长间歇', result['message'])
+
+    def test_saturation_over_two_percent_is_rejected(self):
+        """3% 采样点削顶到 3.5 mV（超过 2% 饱和阈值）时必须请重测。"""
+        samples = ecg_samples(regular_rr(20), fs=250, noise=0.004)
+        for index in range(0, len(samples), 33):
+            samples[index] = 3.5
+        result = self._analyze(samples)
+        self.assertEqual(result['status'], 'rejected')
+        self.assertFalse(result['quality']['ok'])
+        self.assertIn('saturation', result['quality']['flags'])
+        self.assertIsNone(result['af_probability'])
+        self.assertIn('重测', result['message'])
+
+    def test_baseline_wander_is_rejected(self):
+        """2.97 mV 漂移（旧规则只扣 35 分，score 65 仍放行）必须 rejected。
+
+        硬性不可用项命中即拒绝：漂移会让 ST 段与 T 波失真，不能据此报正常。
+        """
+        base = ecg_samples(regular_rr(20), fs=250, noise=0.004)
+        samples = [v + 1.5 * math.sin(2 * math.pi * 0.2 * i / 250)
+                   for i, v in enumerate(base)]
+        result = self._analyze(samples)
+        self.assertEqual(result['status'], 'rejected')
+        self.assertFalse(result['quality']['ok'])
+        self.assertIn('baseline_wander', result['quality']['flags'])
+        self.assertEqual(result['conclusion'], 'inconclusive')
+        self.assertIsNone(result['af_probability'])
+        self.assertGreater(result['quality']['metrics']['wander_mv'], 2.5)
+        # 拒绝分支的固定结构：不得留下半成品指标
+        self.assertEqual(result['metrics'], {'r_peaks': 0, 'hrv': {},
+                                             'rhythm_screen': {},
+                                             'morphology_dims': 0})
+        self.assertEqual(result['storage']['waveform'], [])
+
+    def test_high_frequency_noise_is_rejected(self):
+        """45 Hz/0.5 mV 噪声（noise_ratio≈2.37）必须 rejected，而不是 score 70 放行。"""
+        base = ecg_samples(regular_rr(20), fs=250, noise=0.004)
+        samples = [v + 0.5 * math.sin(2 * math.pi * 45 * i / 250)
+                   for i, v in enumerate(base)]
+        result = self._analyze(samples)
+        self.assertEqual(result['status'], 'rejected')
+        self.assertFalse(result['quality']['ok'])
+        self.assertIn('high_noise', result['quality']['flags'])
+        self.assertEqual(result['conclusion'], 'inconclusive')
+        self.assertIsNone(result['af_probability'])
+        self.assertGreater(result['quality']['metrics']['noise_ratio'], 2.0)
+        self.assertEqual(result['metrics']['r_peaks'], 0)
+        self.assertEqual(result['metrics']['hrv'], {})
 
 
 if __name__ == '__main__':

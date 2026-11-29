@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """模型/规则资产与 manifest 登记一致性（含 required=false 的可选资产）。"""
 import hashlib
+import os
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,8 @@ from ecg import risk as risk_engine
 
 ALL_DIR = Path(__file__).resolve().parents[1]
 
-OPTIONAL_ASSETS = ('xgb_model.pkl', 'ecg_quality_rules.json')
+# ecg_quality_rules.json 是运行时必需（risk_core.ecg_rules 硬依赖），manifest 已改 required=true
+OPTIONAL_ASSETS = ('xgb_model.pkl',)
 
 
 class ManifestTests(SimpleTestCase):
@@ -34,12 +36,17 @@ class ManifestTests(SimpleTestCase):
             self.assertIsNotNone(entry, name)
             self.assertFalse(entry.get('required', True), name)
             self.assertIn(name, checked)
+        # 规则资产曾被误标 required=false：缺失时部署卡口放行、运行时全部 500
+        self.assertTrue(model_registry.entry('ecg_quality_rules.json')['required'])
 
     def test_required_only_skips_optional_but_manifest_declares_them(self):
         report = model_registry.verify(required_only=True)
+        self.assertTrue(report['ok'], report['errors'])
         names = {item['file'] for item in report['checked']}
         for name in OPTIONAL_ASSETS:
             self.assertNotIn(name, names)
+        # 规则资产属必需，required_only 必须校验并包含它
+        self.assertIn('ecg_quality_rules.json', names)
         self.assertEqual(model_registry.entry('ecg_quality_rules.json')['size'], 884)
 
     def test_optional_asset_corruption_is_detected(self):
@@ -80,9 +87,12 @@ class AssetLoadTests(SimpleTestCase):
 
 class CheckScriptTests(SimpleTestCase):
     def _run(self, script):
+        # 清掉测试进程注入的 settings：脚本必须能在干净环境独立跑（部署卡口前提）
+        env = {k: v for k, v in os.environ.items()
+               if k not in ('DJANGO_SETTINGS_MODULE', 'DJANGO_DEBUG', 'DJANGO_SECRET_KEY')}
         return subprocess.run([sys.executable, str(ALL_DIR / 'tests' / script)],
                               cwd=str(ALL_DIR), capture_output=True, text=True,
-                              timeout=180)
+                              env=env, timeout=180)
 
     def test_check_models_script_passes(self):
         result = self._run('check_models.py')
@@ -100,5 +110,7 @@ class CheckScriptTests(SimpleTestCase):
         for item in tampered['models']:
             if item['file'] == 'xgb_model.pkl':
                 item['size'] = item['size'] + 1
-        with mock.patch.object(model_registry, '_MANIFEST_CACHE', tampered):
+        stat = model_registry.MANIFEST_PATH.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        with mock.patch.object(model_registry, '_MANIFEST_CACHE', (stamp, tampered)):
             self.assertEqual(check_models.main(), 1)

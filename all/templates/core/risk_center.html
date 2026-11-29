@@ -279,7 +279,8 @@
 <script>
 (function () {
     'use strict';
-    const API_BASE = "{{ risk_api_base }}";
+    // risk_api_base 来自环境变量，可能含引号/反斜杠；escapejs 保证脚本不被截断。
+    const API_BASE = "{{ risk_api_base|escapejs }}";
     const DISCLAIMER = "{{ disclaimer|escapejs }}";
     const historyData = JSON.parse(document.getElementById('history-data').textContent || '[]');
     const COLORS = {low: '#28a745', medium: '#ffc107', high: '#dc3545', unassessed: '#6c757d'};
@@ -444,7 +445,9 @@
         ctx.stroke();
     }
 
-    const MAX_SAMPLES = 200000;              // 与后端 MAX_BATCH_SAMPLES 一致
+    // 心电波形上限与后端 ECG_MAX_SAMPLES 一致（risk_core.MAX_WAVEFORM_SAMPLES
+    // = 120 s × 1000 Hz = 120000）；血糖批次才用 200000，前端上传只处理波形。
+    const MAX_SAMPLES = 120000;
     const MAX_FILE_BYTES = 10 * 1024 * 1024; // 20 万样本 CSV 约 2 MB，留足余量
 
     function keepFinite(values) {
@@ -514,7 +517,9 @@
                 method: 'POST',
                 body: JSON.stringify({
                     samples: samples, sample_rate: fs, unit: 'mV',
-                    lead_count: 1, source: 'manual',
+                    // source 由服务端按凭据派生（会话=manual/设备令牌=device），
+                    // 客户端不再传，避免被误认为可信来源。
+                    lead_count: 1,
                     device_id: 'web-upload',
                     notes: ('网页上传 ' + file.name).slice(0, 200)
                 })

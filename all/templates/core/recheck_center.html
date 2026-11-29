@@ -9,6 +9,9 @@
         <a class="btn btn-sm btn-outline-primary" href="{% url 'risk_center' %}">返回风险中心</a>
     </div>
     <div class="alert alert-warning py-2 small"><i class="bi bi-info-circle"></i> {{ disclaimer|default:"本系统只做房颤风险筛查提示，不构成诊断；疑似必须由医生判读。" }}</div>
+    {% if data_error %}
+    <div class="alert alert-danger py-2 small"><i class="bi bi-exclamation-triangle"></i> 部分数据读取失败，任务或留痕可能不完整，请刷新重试（服务端日志已记录）。</div>
+    {% endif %}
 
     <div class="card-custom mb-3">
         <h5><i class="bi bi-hourglass-split"></i> 待复核</h5>
@@ -19,8 +22,8 @@
                 {% for task in tasks %}
                     <tr>
                         <td><span class="badge bg-{% if task.level == 'high' %}danger{% elif task.level == 'medium' %}warning text-dark{% else %}success{% endif %}">{{ task.level_text }}</span></td>
-                        <td class="small">{{ task.due_at|date:'Y-m-d H:i' }}</td>
-                        <td class="small">{{ task.due_at|date:'Y-m-d H:i' }}{% if task.overdue %} <span class="badge bg-danger">已到期</span>{% endif %}</td>
+                        <td class="small">{{ task.created_at|date:'Y-m-d H:i'|default:'—' }}</td>
+                        <td class="small">{{ task.due_at|date:'Y-m-d H:i'|default:'—' }}{% if task.overdue %} <span class="badge bg-danger">已到期</span>{% endif %}</td>
                         <td class="small">{{ task.attempts }}</td>
                         <td class="small">{{ task.channels }}</td>
                         <td class="small">{{ task.note }}</td>
@@ -61,7 +64,8 @@
 <script>
 (function () {
     'use strict';
-    const API_BASE = "{{ risk_api_base }}";
+    // risk_api_base 来自环境变量，可能含引号/反斜杠；escapejs 保证脚本不被截断。
+    const API_BASE = "{{ risk_api_base|escapejs }}";
     // FastAPI 的 detail 可能是字符串或数组（422 校验错误），逐条展开成文本。
     function detailText(detail) {
         if (Array.isArray(detail)) {

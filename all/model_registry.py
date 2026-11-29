@@ -6,8 +6,8 @@
 约定：
     - `all/models/` 是唯一权重目录；`all/models/manifest.json` 是唯一登记清单。
     - 服务启动加载任何权重前先校验 sha256 与文件大小，不匹配直接拒绝加载。
-    - 换权重必须同步更新 manifest（可用 `python tests/check_models.py --refresh`
-      重新生成哈希，但需人工确认后再提交）。
+    - 换权重必须同步更新 manifest 的 sha256 与 size（改完用
+      `python tests/check_models.py` 校验，通过后再提交）。
 """
 import hashlib
 import json
@@ -19,13 +19,16 @@ _MANIFEST_CACHE = None
 
 
 def load_manifest():
+    """读取并缓存 manifest；文件 mtime/size 变化时自动重读（长期运行进程不必重启）。"""
     global _MANIFEST_CACHE
-    if _MANIFEST_CACHE is None:
-        if not MANIFEST_PATH.exists():
-            raise RuntimeError(f'模型登记清单缺失: {MANIFEST_PATH}')
+    if not MANIFEST_PATH.exists():
+        raise RuntimeError(f'模型登记清单缺失: {MANIFEST_PATH}')
+    stat = MANIFEST_PATH.stat()
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    if _MANIFEST_CACHE is None or _MANIFEST_CACHE[0] != stamp:
         with MANIFEST_PATH.open(encoding='utf-8') as fh:
-            _MANIFEST_CACHE = json.load(fh)
-    return _MANIFEST_CACHE
+            _MANIFEST_CACHE = (stamp, json.load(fh))
+    return _MANIFEST_CACHE[1]
 
 
 def sha256(path):
@@ -37,8 +40,8 @@ def sha256(path):
 
 
 def entry(filename):
-    for item in load_manifest()['models']:
-        if item['file'] == filename:
+    for item in load_manifest().get('models', []):
+        if item.get('file') == filename:
             return item
     return None
 
@@ -51,10 +54,13 @@ def manifest_schema_errors():
     """
     errors = []
     data = load_manifest()
-    for item in data['models']:
+    for item in data.get('models', []):
+        name = item.get('file') or '<未命名字段>'
+        if not item.get('file'):
+            errors.append('存在缺少 file 字段的模型条目')
         v = item.get('version')
         if not isinstance(v, int) or v < 1:
-            errors.append(f'{item["file"]} 缺少有效 version（正整数）')
+            errors.append(f'{name} 缺少有效 version（正整数）')
     if 'changelog' not in data:
         errors.append('manifest 缺少顶层 changelog（换权重必须留痕）')
     return errors

@@ -34,6 +34,7 @@ def _task_rows(user):
     for task in risk_core.pending_tasks(user):
         rows.append({
             'id': task.id,
+            'created_at': task.created_at,
             'level': task.level_at_creation,
             'level_text': task.get_level_at_creation_display(),
             'due_at': task.due_at,
@@ -86,6 +87,7 @@ def risk_center(request):
 def recheck_center(request):
     """复核任务中心：待办 + 最近留痕（上传 / 完成 / 提醒 / 升级）。"""
     user = request.user
+    errors = []
     events = []
     try:
         for event in RecheckEvent.objects.filter(user=user).order_by('-happened_at')[:50]:
@@ -98,10 +100,12 @@ def recheck_center(request):
             })
     except Exception:
         logger.warning('复核留痕读取失败', exc_info=True)
+        errors.append('events')
     context = {
-        'tasks': _safe(lambda: _task_rows(user), []),
+        'tasks': _safe(lambda: _task_rows(user), [], errors=errors),
         'events': events,
-        'state': _safe(lambda: risk_core.current_state(user), {}),
+        'state': _safe(lambda: risk_core.current_state(user), {}, errors=errors),
+        'data_error': bool(errors),
         'risk_api_base': getattr(settings, 'RISK_API_BASE', ''),
         'disclaimer': DISCLAIMER,
     }

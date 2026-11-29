@@ -61,9 +61,61 @@ server {
         proxy_pass http://glucose_api/health;
     }
 
-    # 30 分钟房颤/复核接口：FastAPI 路由自带 /api 前缀，必须保留完整 URI。
-    # 注意不能写成 proxy_pass http://glucose_api/;（尾斜杠会剥掉 /api，上游收到 /risk/current 而 404）。
-    location ~ ^/api/(ecg|risk|recheck|org)/ {
+    # ============================================================
+    # /api 路由归属（顺序即优先级，勿随意调整）
+    #
+    # 1) 精确匹配 = 优先于前缀与正则 location：Django 的
+    #    /api/org/overview/ 必须先钉死，否则会被下面的 FastAPI 正则
+    #    ^/api/(ecg|risk|recheck)/ 之外的旧 org 正则抢走（原 bug：404）。
+    # 2) 正则 location 按出现顺序匹配：Django 既有业务接口（af/alerts/
+    #    glucose/combined/feedback/records）必须以【保留 /api 前缀】转发给
+    #    django_app；原来落到 /api/ 兜底被剥前缀，上游没有 /af/... 导致 404。
+    # 3) 之后才是 FastAPI 的 /api/(ecg|risk|recheck)/ 与精确
+    #    /api/org/risk-board（FastAPI 路由自带 /api，proxy_pass 不能带尾斜杠）。
+    # 4) 最后的 /api/ 前缀兜底只服务旧接口（/predict、/auth/login 等），
+    #    proxy_pass 带尾斜杠剥掉 /api。
+    # ============================================================
+    location = /api/org/overview/ {
+        proxy_pass http://django_app;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
+    # 无尾斜杠时让 Django 自己做 APPEND_SLASH，避免被兜底剥前缀后送错上游
+    location = /api/org/overview {
+        return 308 /api/org/overview/;
+    }
+
+    # Django 归属：保留 /api 前缀（上游路由就是 /api/af/... 等）
+    location ~ ^/api/(af|alerts|glucose|combined|feedback|records)(/|$) {
+        proxy_pass http://django_app;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
+    # FastAPI 30 分钟房颤/复核接口：路由自带 /api 前缀，必须保留完整 URI。
+    # 不能写成 proxy_pass http://glucose_api/;（尾斜杠会剥掉 /api -> 上游 404）。
+    location ~ ^/api/(ecg|risk|recheck)/ {
+        limit_req zone=api_rate burst=20 nodelay;
+        proxy_pass http://glucose_api;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
+    # 机构风险看板：只此一条 org 路径属于 FastAPI
+    location ~ ^/api/org/risk-board/?$ {
         limit_req zone=api_rate burst=20 nodelay;
         proxy_pass http://glucose_api;
         proxy_http_version 1.1;

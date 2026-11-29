@@ -12,7 +12,7 @@
 """
 import json
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 import risk_core
 
@@ -27,7 +27,10 @@ class Command(BaseCommand):
                             help='以 JSON 输出，便于 systemd/journal 采集')
 
     def handle(self, *args, **options):
-        result = risk_core.scan_recheck(max_reminders=max(1, options['max_reminders']))
+        reminders = options['max_reminders']
+        if not 1 <= reminders <= 50:
+            raise CommandError('--max-reminders 必须在 1..50 之间（收到 %r）' % reminders)
+        result = risk_core.scan_recheck(max_reminders=reminders)
         if options['json']:
             self.stdout.write(json.dumps(result, ensure_ascii=False))
         else:
