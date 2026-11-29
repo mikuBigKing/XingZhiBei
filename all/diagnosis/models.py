@@ -219,8 +219,12 @@ def get_org_membership(user):
 
 
 def authorized_residents(org):
-    """机构当前有效授权的居民 QuerySet（机构端所有数据查询的过滤基线）。"""
-    return org.authorizations.filter(revoked_at__isnull=True).select_related('resident')
+    """机构当前有效授权的居民 QuerySet（机构端所有数据查询的过滤基线）。
+
+    同时排除停用账号：停用居民的数据不应继续出现在机构看板与导出里。
+    """
+    return (org.authorizations.filter(revoked_at__isnull=True, resident__is_active=True)
+            .select_related('resident'))
 
 
 class FeedbackRecord(models.Model):

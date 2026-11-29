@@ -36,8 +36,13 @@
     </div>
 
     <div class="alert alert-warning py-2 small">
-        <i class="bi bi-info-circle"></i> {{ disclaimer }}
+        <i class="bi bi-info-circle"></i> {{ disclaimer|default:"本系统只做房颤风险筛查提示，不构成诊断；疑似必须由医生判读。" }}
     </div>
+    {% if data_error %}
+    <div class="alert alert-danger py-2 small">
+        <i class="bi bi-exclamation-triangle"></i> 部分数据读取失败，页面内容可能不完整，请刷新重试或联系管理员（服务端日志已记录）。
+    </div>
+    {% endif %}
 
     <div class="row g-3 mb-3">
         <div class="col-lg-4">
@@ -279,8 +284,33 @@
     const historyData = JSON.parse(document.getElementById('history-data').textContent || '[]');
     const COLORS = {low: '#28a745', medium: '#ffc107', high: '#dc3545', unassessed: '#6c757d'};
 
+    // FastAPI 的错误 detail 可能是字符串、数组（422 校验错误）或对象；
+    // 统一转成可读文本，避免把 [object Object] 直接展示给用户（P2-11）。
+    function detailText(detail) {
+        if (Array.isArray(detail)) {
+            return detail.map(function (item) {
+                if (item && typeof item === 'object') {
+                    const loc = Array.isArray(item.loc) ? item.loc.slice(1).join('.') : '';
+                    return (loc ? loc + '：' : '') + (item.msg || JSON.stringify(item));
+                }
+                return String(item);
+            }).join('；');
+        }
+        if (detail && typeof detail === 'object') {
+            return detail.msg || detail.message || JSON.stringify(detail);
+        }
+        return detail === null || detail === undefined ? '' : String(detail);
+    }
+
+    function errorMessage(data, resp) {
+        const msg = detailText(data && data.detail) || detailText(data && data.message);
+        return msg || ('请求失败（HTTP ' + resp.status + '）');
+    }
+
     function api(path, options) {
-        const opts = Object.assign({credentials: 'same-origin', headers: {}}, options || {});
+        // 跨端口直连 8000 时（RISK_API_BASE）必须带 sessionid：统一 include，
+        // 不能再用 same-origin，否则 Django 会话 Cookie 不会随请求发送（A3）。
+        const opts = Object.assign({credentials: 'include', headers: {}}, options || {});
         if (opts.body && !opts.headers['Content-Type']) {
             opts.headers['Content-Type'] = 'application/json';
         }
@@ -288,8 +318,7 @@
         return fetch(API_BASE + path, opts).then(function (resp) {
             return resp.json().catch(function () { return {}; }).then(function (data) {
                 if (!resp.ok) {
-                    const msg = data.detail || data.message || ('请求失败（HTTP ' + resp.status + '）');
-                    throw new Error(msg);
+                    throw new Error(errorMessage(data, resp));
                 }
                 return data;
             });
@@ -351,14 +380,17 @@
         document.getElementById('baselineVersion').textContent = st.baseline ? ('v' + st.baseline.version) : '未建立';
         document.getElementById('modelStatus').textContent = st.model_status || '未评估';
         const list = document.getElementById('attributions');
-        list.innerHTML = '';
+        while (list.firstChild) { list.removeChild(list.firstChild); }
         (st.attributions || []).slice(0, 3).forEach(function (item) {
             const li = document.createElement('li');
             li.textContent = (item.label || item.feature || '特征') + '：' + fmt(item.contribution, 2);
             list.appendChild(li);
         });
         if (!list.children.length) {
-            list.innerHTML = '<li class="text-muted">暂无评估数据</li>';
+            const li = document.createElement('li');
+            li.className = 'text-muted';
+            li.textContent = '暂无评估数据';
+            list.appendChild(li);
         }
     }
 
@@ -412,53 +444,98 @@
         ctx.stroke();
     }
 
+    const MAX_SAMPLES = 200000;              // 与后端 MAX_BATCH_SAMPLES 一致
+    const MAX_FILE_BYTES = 10 * 1024 * 1024; // 20 万样本 CSV 约 2 MB，留足余量
+
+    function keepFinite(values) {
+        // split→Number 会得到 NaN（表头、空列、千分位等）；NaN 经
+        // JSON.stringify 变成 null 会被后端 422 拒绝，所以这里先过滤掉（P2-11）。
+        const numbers = [];
+        values.forEach(function (raw) {
+            const num = Number(raw);
+            if (isFinite(num)) { numbers.push(num); }
+        });
+        if (!numbers.length) { throw new Error('文件不含有效数值'); }
+        if (numbers.length > MAX_SAMPLES) {
+            throw new Error('样本数 ' + numbers.length + ' 超过上限 ' + MAX_SAMPLES + '，请分段上传');
+        }
+        return numbers;
+    }
+
     function parseSamples(text) {
         const trimmed = (text || '').trim();
         if (!trimmed) { throw new Error('文件为空'); }
         if (trimmed[0] === '[') {
-            const arr = JSON.parse(trimmed);
+            let arr;
+            try { arr = JSON.parse(trimmed); }
+            catch (err) { throw new Error('JSON 解析失败：' + err.message); }
             if (!Array.isArray(arr)) { throw new Error('JSON 必须是数值数组'); }
-            return arr;
+            return keepFinite(arr);
         }
-        return trimmed.split(/[\s,;]+/).filter(function (v) { return v !== ''; }).map(Number);
+        return keepFinite(trimmed.split(/[\s,;]+/).filter(function (v) { return v !== ''; }));
     }
 
     // ---------- 上传 ----------
+    // 后端返回的文案一律用 textContent 渲染，杜绝 innerHTML 拼接（P2-10）。
+    function appendUploadStatus(text, cls) {
+        const span = document.createElement('span');
+        span.className = cls || 'text-muted';
+        span.textContent = text;
+        document.getElementById('uploadResult').appendChild(span);
+    }
+
+    function setUploadStatus(text, cls) {
+        const result = document.getElementById('uploadResult');
+        while (result.firstChild) { result.removeChild(result.firstChild); }
+        appendUploadStatus(text, cls);
+    }
+
     document.getElementById('uploadBtn').addEventListener('click', function () {
         const input = document.getElementById('ecgFile');
-        const result = document.getElementById('uploadResult');
         if (!input.files || !input.files.length) {
-            result.innerHTML = '<span class="text-danger">请先选择波形文件</span>';
+            setUploadStatus('请先选择波形文件', 'text-danger');
             return;
         }
         const file = input.files[0];
+        if (file.size > MAX_FILE_BYTES) {
+            setUploadStatus('文件过大（上限 10 MB），请裁剪或分段上传', 'text-danger');
+            return;
+        }
         const reader = new FileReader();
+        reader.onerror = function () { setUploadStatus('文件读取失败，请重试', 'text-danger'); };
         reader.onload = function () {
             let samples;
             try { samples = parseSamples(String(reader.result)); }
-            catch (err) { result.innerHTML = '<span class="text-danger">解析失败：' + err.message + '</span>'; return; }
+            catch (err) { setUploadStatus('解析失败：' + err.message, 'text-danger'); return; }
             const fs = Number(document.getElementById('ecgFs').value);
             drawWave(samples);
-            result.innerHTML = '<span class="text-muted">质量门控与节律分析中…</span>';
+            setUploadStatus('质量门控与节律分析中…', 'text-muted');
             api('/api/ecg/upload', {
                 method: 'POST',
                 body: JSON.stringify({
                     samples: samples, sample_rate: fs, unit: 'mV',
                     lead_count: 1, source: 'manual',
-                    device_id: 'web-upload', notes: '网页上传 ' + file.name
+                    device_id: 'web-upload',
+                    notes: ('网页上传 ' + file.name).slice(0, 200)
                 })
             }).then(function (data) {
-                const cls = data.ok ? 'text-success' : 'text-danger';
-                result.innerHTML = '<span class="' + cls + '">' + (data.message || data.conclusion_text || '') + '</span>' +
-                    ' <span class="text-muted small">质量分 ' + (data.quality ? data.quality.score : '—') +
-                    (data.heart_rate ? ' / 心率 ' + fmt(data.heart_rate, 0) + ' bpm' : '') + '</span>';
+                // 质量不合格是 200 + status='rejected'，按 ok 区分提示颜色。
+                setUploadStatus(data.message || data.conclusion_text || '上传完成',
+                                data.ok ? 'text-success' : 'text-danger');
+                appendUploadStatus(' 质量分 ' + (data.quality ? data.quality.score : '—') +
+                    (data.heart_rate ? ' / 心率 ' + fmt(data.heart_rate, 0) + ' bpm' : ''),
+                    'text-muted small');
                 if (data.ok && document.getElementById('asBaseline').checked && data.record_id) {
                     return api('/api/ecg/' + data.record_id + '/baseline', {method: 'POST'})
-                        .then(function (res) { result.innerHTML += ' <span class="text-success small">已设为基线 v' + res.baseline.version + '</span>'; })
-                        .catch(function (err) { result.innerHTML += ' <span class="text-warning small">基线未建立：' + err.message + '</span>'; });
+                        .then(function (res) {
+                            appendUploadStatus(' 已设为基线 v' + res.baseline.version, 'text-success small');
+                        })
+                        .catch(function (err) {
+                            appendUploadStatus(' 基线未建立：' + err.message, 'text-warning small');
+                        });
                 }
             }).then(function () { refresh(); })
-              .catch(function (err) { result.innerHTML = '<span class="text-danger">' + err.message + '</span>'; });
+              .catch(function (err) { setUploadStatus(err.message, 'text-danger'); });
         };
         reader.readAsText(file);
     });
@@ -484,31 +561,50 @@
     document.getElementById('profileForm').addEventListener('submit', function (event) {
         event.preventDefault();
         const form = event.target;
+        const msg = document.getElementById('profileMsg');
+        if (form.reportValidity && !form.reportValidity()) { return; }
         const payload = {};
+        let invalid = false;
         ['age', 'diabetes_years', 'hba1c', 'bmi'].forEach(function (key) {
             const val = form.elements[key].value;
-            if (val !== '') { payload[key] = Number(val); }
+            if (val === '') { return; }
+            const num = Number(val);
+            if (!isFinite(num)) { invalid = true; return; }
+            payload[key] = num;
         });
+        if (invalid) { msg.textContent = '请输入有效的数字'; return; }
         ['hypertension', 'heart_failure', 'stroke', 'vascular_disease', 'osa'].forEach(function (key) {
             payload[key] = form.elements[key].checked;
         });
+        // 服务端对未知字段/越界值返回 422，detail 可能是数组，errorMessage 会展开。
         api('/api/risk/profile', {method: 'PUT', body: JSON.stringify(payload)})
-            .then(function () { document.getElementById('profileMsg').textContent = '已保存'; })
-            .catch(function (err) { document.getElementById('profileMsg').textContent = err.message; });
+            .then(function () { msg.textContent = '已保存'; })
+            .catch(function (err) { msg.textContent = err.message; });
     });
 
     // ---------- 配置 ----------
     const configForm = document.getElementById('configForm');
     configForm.addEventListener('submit', function (event) {
         event.preventDefault();
+        const msg = document.getElementById('configMsg');
+        if (configForm.reportValidity && !configForm.reportValidity()) { return; }
         const payload = {};
+        let invalid = false;
         configForm.querySelectorAll('input, select').forEach(function (el) {
             if (el.disabled || !el.name) { return; }
-            payload[el.name] = el.type === 'number' ? Number(el.value) : (el.name === 'low_interval_days' ? Number(el.value) : el.value);
+            const num = Number(el.value);
+            if (el.type === 'number' || el.name === 'low_interval_days') {
+                if (!isFinite(num)) { invalid = true; return; }
+                payload[el.name] = num;
+                return;
+            }
+            payload[el.name] = el.value;
         });
+        if (invalid) { msg.textContent = '请填写有效的数字'; return; }
+        // 值域错误时后端返回 400 + detail 数组，errorMessage 逐条展开（B8）。
         api('/api/risk/config', {method: 'PUT', body: JSON.stringify(payload)})
-            .then(function () { document.getElementById('configMsg').textContent = '配置已保存'; })
-            .catch(function (err) { document.getElementById('configMsg').textContent = err.message; });
+            .then(function () { msg.textContent = '配置已保存'; })
+            .catch(function (err) { msg.textContent = err.message; });
     });
 
     refresh();

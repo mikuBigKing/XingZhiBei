@@ -106,6 +106,7 @@ Django `settings.py` 与共享主干 `health_core.py` 都会读取它。
 | `GLUCOSE_INPUT_COOLDOWN` | `300` | 录入节流（秒），`0` 关闭 |
 | `GLUCOSE_ALARM_COOLDOWN` | `1800` | HIGH 告警时间冷却（秒） |
 | `GLUCOSE_ALLOWED_ORIGINS` | `http://127.0.0.1:5173,http://localhost:5173` | CORS 与写请求 Origin 白名单 |
+| `RISK_API_BASE` | 空（同源） | 风险中心页面调用 p30 接口的基址：生产留空，走 nginx 同源 `/api/*`；本地跨源调试可设 `http://127.0.0.1:8000`（需 CORS 与 `credentials` 配合） |
 | `DJANGO_DB_ENGINE` | `sqlite` | 设为 `postgresql` 切换生产库，另需 `DJANGO_DB_NAME`（必填）/ `DJANGO_DB_USER` / `DJANGO_DB_PASSWORD` / `DJANGO_DB_HOST` / `DJANGO_DB_PORT` / `DJANGO_DB_CONN_MAX_AGE` |
 
 数据库默认 `all/db.sqlite3`（迁移已包含 `0005`：LoginAttempt、Alert/AlertSettings、机构端四表）。
@@ -115,8 +116,9 @@ Django `settings.py` 与共享主干 `health_core.py` 都会读取它。
 产物在 `backups/`（已 gitignore），自动清理超龄备份，退出码 0/1 可被定时任务直接消费。
 
 **静态敏感字段加密**（阶段5）：`VisitRecord.content`（随访内容）经 `EncryptedTextField` 透明加密——
-密钥来自 `DJANGO_FIELD_ENCRYPTION_KEY`（`python all/manage.py genfieldkey` 生成），未配置时明文兼容、
-历史明文读取不受影响；加密字段不可做数据库内容检索。
+密钥来自 `DJANGO_FIELD_ENCRYPTION_KEY`（`python all/manage.py genfieldkey` 生成）。
+`DEBUG=0` 时未配置该密钥会**拒绝启动**（避免波形/病历明文入库）；`DEBUG=1` 下明文兼容、历史明文仍可读。
+加密字段不可做数据库内容检索。
 
 ---
 
@@ -137,7 +139,7 @@ Django `settings.py` 与共享主干 `health_core.py` 都会读取它。
 | `/org/`、`/org/residents/`、`/org/stats/` | GET | 机构工作台 / 辖区居民（搜索+风险筛选）/ 统计报表（仅机构账号） |
 | `/org/residents/<id>/`、`/org/residents/<id>/visit/` | GET / POST | 居民健康档案 / 新增随访（需居民有效授权） |
 
-**FastAPI（`/api` 前缀由 Vite 代理剥离；所有写请求需 `X-Requested-With: XMLHttpRequest`）**
+**FastAPI（旧接口自身不带 `/api` 前缀，由 nginx `location /api/` 剥前缀转发；新增房颤接口自带 `/api` 前缀，走不剥前缀的 `location ~ ^/api/(ecg|risk|recheck|org)/`；所有写请求需 `X-Requested-With: XMLHttpRequest`）**
 
 | 路径 | 方法 | 作用 |
 |---|---|---|
@@ -156,7 +158,7 @@ Django `settings.py` 与共享主干 `health_core.py` 都会读取它。
 - **血糖模型口径**：6 点窗口 / 17 维特征 / XGBClassifier + XGBRegressor，权重为 `all/models/classifier.pkl` + `regressor.pkl`。重训用 `backend/train.py`（产物默认写回 `all/models/`）。
 - **实验线**：`backend/text.py` + `features.py` 是 18 点窗口 / 43 维的单模型实验，产物 `xgb_model_experimental.pkl` **不会被线上加载**；`config.py` / `model.py` / `alarm.py` 同属实验线，请勿在服务进程中导入。
 - **可解释性**：`explain_glucose` 装了 `shap` 时用 TreeExplainer 输出 SHAP 值；未安装时降级为局部扰动敏感度（**不是严格 SHAP，数值不可跨特征相加**）。响应中的 `method` / `method_note` 明确标注口径。`shap` 已列入必选依赖，正常环境均走真 SHAP 路径。
-- **权重登记**：`all/models/` 是唯一权重目录，`all/models/manifest.json` 登记 6 个文件的 SHA-256、大小、口径与训练来源。服务启动前由 `all/model_registry.py` 校验；哈希不符、维度不符（17 维）或房颤 `state_dict` 键不匹配都会**拒绝加载并返回明确错误**，不再用 `strict=False` + 裸 except 静默降级。`yc/glucose_prediction_system/models/` 的三份重复副本已删除（哈希与主干完全一致且无引用）。换权重后运行 `python tests/check_models.py --refresh`。`/health` 会暴露 `model_integrity` 与 `model_load_errors`。
+- **权重登记**：`all/models/` 是唯一权重目录，`all/models/manifest.json` 登记 8 个文件的 SHA-256、大小、口径与训练来源。服务启动前由 `all/model_registry.py` 校验；哈希不符、维度不符（17 维）或房颤 `state_dict` 键不匹配都会**拒绝加载并返回明确错误**，不再用 `strict=False` + 裸 except 静默降级。`yc/glucose_prediction_system/models/` 的三份重复副本已删除（哈希与主干完全一致且无引用）。换权重后运行 `cd all && python tests/check_models.py`：脚本逐项比对 sha256 与体积并列出需更新条目（manifest 需手工同步）。`/health` 只返回 `model_ready` 布尔值，详细错误写服务日志。
 
 ---
 
@@ -171,11 +173,11 @@ Django `settings.py` 与共享主干 `health_core.py` 都会读取它。
 ## 8. 测试与构建
 
 ```bash
-# 模型权重登记校验（无需启动服务）
+# 模型权重登记校验（无需启动服务；从 all/ 目录执行）
+cd all
 python tests/check_models.py
-python tests/check_models.py --refresh   # 更换权重后同步 sha256 / size
 
-# 端到端冒烟测试（需三个服务已启动），27 项断言
+# 引擎与规则冒烟（不建库）
 python tests/smoke_test.py
 
 # Django 静态检查
@@ -201,7 +203,7 @@ Windows 下 `npm run build` 需要 `lightningcss-win32-x64-msvc` 原生绑定；
 | ~~机构端~~ | 已上线 MVP（阶段4）：机构工作台 / 辖区居民 / 健康档案 / 随访 / 统计报表，按居民授权隔离；Django Admin 仅作运维审计 |
 | 生产部署 | 前端 `dist/` 与 Django 静态资源尚无统一反向代理；未用 gunicorn/whitenoise |
 | 数据 | SQLite 与演示数据不入库（已加 `.gitignore`）；权重已收敛到单一目录并做 SHA-256 校验，但尚无训练→评估→版本发布→回滚的完整流程，也无数据库备份/迁移脚本 |
-| 工程化 | 已有 unittest 用例（all/tests/，35 个，运行方式见 11.9）；无 CI 流水线；前端单包 1.35 MB 未做代码分割 |
+| 工程化 | 已有 unittest 用例（all/tests/，118 个，含 FastAPI TestClient 的 20 条 HTTP 用例与 8 条页面用例，运行方式见 11.9）；无 CI 流水线；前端单包 1.35 MB 未做代码分割 |
 | 文档 | 30 分钟房颤预警已按实现口径补齐（第 11 节）；SHAP、机构端描述与历史文档的差异见第 10 节 |
 
 ---
@@ -253,7 +255,7 @@ Windows 下 `npm run build` 需要 `lightningcss-win32-x64-msvc` 原生绑定；
 复用既有的 `Alert` / `AlertSettings`（免打扰）、`Organization` / `OrgMembership` /
 `ResidentAuthorization`（机构授权）、`VisitRecord` / `FeedbackRecord`。
 
-### 11.4 接口（FastAPI :8000，生产经 nginx `/api/` 转发）
+### 11.4 接口（FastAPI :8000，生产经 nginx 转发；新路径保留 `/api` 前缀，见 11.8）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -322,8 +324,15 @@ python manage.py scan_recheck --json
   否则 `model_registry.checked_path()` 拒绝加载。
 - **环境变量红线**：`shared/.env` 永远不要用本地版本覆盖——`DJANGO_FIELD_ENCRYPTION_KEY` 一变，
   已加密的病历/随访/波形永久不可解。
+- **nginx 改动**：`server-config/nginx/manbing-ip` 新增 `location ~ ^/api/(ecg|risk|recheck|org)/`，
+  `proxy_pass http://glucose_api;` **不带尾斜杠**以保留 `/api`；旧的 `location /api/` 继续剥前缀服务旧接口，两者并存。
+- **环境变量**：`RISK_API_BASE` 生产留空（同源经 nginx）；本地跨源调试才设置。
 - 上线顺序：上传新 release → `migrate` → 切 `current` 软链 → 重启 `manbing-django` 与 `manbing-api`
-  → `systemctl enable --now manbing-recheck.timer` → `curl /api/health` 验证。
+  → `systemctl daemon-reload && systemctl enable --now manbing-recheck.timer` → `curl /api/health` 验证。
+- **验证命令**：`curl -k -i https://8.137.207.209:8443/api/risk/current` 应返回 `401`（未登录）；
+  若返回 `404`，说明 nginx 仍在剥 `/api` 前缀或未 reload。
+- 定时单元路径必须与另两个 unit 一致（`/srv/manbing/releases/current/...`）；可用
+  `systemctl start manbing-recheck.service && journalctl -u manbing-recheck -n 20` 确认扫描有输出。
 
 ### 11.9 测试
 

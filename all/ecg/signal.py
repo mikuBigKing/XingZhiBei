@@ -45,6 +45,14 @@ DEFAULT_RULES = {
         'score_min': 60,
         'rpeak_hr_range': [30, 220],
     },
+    'rpeak': {
+        'smoothing_ms': 20,
+        'refractory_ms': 240,
+        't_guard_min_s': 0.18,
+        't_guard_max_s': 0.50,
+        't_amp_ratio': 0.85,
+        't_slope_ratio': 0.55,
+    },
     'af_screen': {
         'rr_cv_min': 0.12,
         'rmssd_ms_min': 90.0,
@@ -72,6 +80,30 @@ def _to_list(x):
     if np is not None and isinstance(x, np.ndarray):
         return x.astype(float).tolist()
     return [float(v) for v in x]
+
+
+def _interpolate_missing(values, bad_indices):
+    """把 non-finite / None 样本按左右最近的有限样本线性插值。"""
+    filled = [float(v) if (v is not None and math.isfinite(v)) else None
+              for v in values]
+    good = [i for i, v in enumerate(filled) if v is not None]
+    if not good:
+        raise SignalValidationError('波形全部缺失或非数值，请重测')
+    bad = set(bad_indices)
+    for i in sorted(bad):
+        left = max((j for j in good if j < i), default=None)
+        right = min((j for j in good if j > i), default=None)
+        if left is None and right is None:
+            filled[i] = 0.0
+        elif left is None:
+            filled[i] = filled[right]
+        elif right is None:
+            filled[i] = filled[left]
+        else:
+            span = right - left
+            frac = (i - left) / float(span) if span else 0.0
+            filled[i] = filled[left] * (1.0 - frac) + filled[right] * frac
+    return filled
 
 
 def _median(values):
@@ -218,6 +250,9 @@ def validate(samples, sample_rate, unit='mV', duration_s=None, rules=None):
         fs = float(sample_rate)
     except (TypeError, ValueError):
         raise SignalValidationError('采样率缺失或不是数字')
+    if not math.isfinite(fs) or fs <= 0:
+        # fs<=0 会让 duration=len/fs 直接除零，NaN 又能绕过下面的范围比较
+        raise SignalValidationError('采样率必须是大于 0 的有限数值')
 
     if fs < fs_cfg.get('min', 100) or fs > fs_cfg.get('max', 1000):
         errors.append(f'采样率 {fs:g} Hz 超出支持范围 '
@@ -233,11 +268,15 @@ def validate(samples, sample_rate, unit='mV', duration_s=None, rules=None):
     if len(raw) < 10:
         raise SignalValidationError('波形样本过少，无法分析')
 
-    bad_ratio = sum(1 for v in raw if v is None or not math.isfinite(v)) / len(raw)
-    if bad_ratio > 0.01:
-        raise SignalValidationError(f'{bad_ratio:.1%} 的样本缺失或非数值，请重测')
-
-    finite = [v for v in raw if v is not None and math.isfinite(v)]
+    bad = [i for i, v in enumerate(raw) if v is None or not math.isfinite(v)]
+    if len(bad) / len(raw) > 0.01:
+        raise SignalValidationError(
+            f'{len(bad) / len(raw):.1%} 的样本缺失或非数值，请重测')
+    warnings = []
+    if bad:
+        # 少量坏点若直接参与 FFT，会把整段频谱污染成 NaN；按相邻好点线性插值
+        raw = _interpolate_missing(raw, bad)
+        warnings.append(f'{len(bad)} 个缺失/非有限样本已按相邻样本线性插值')
     unit = (unit or 'mV').strip()
     if unit in ('uV', 'µV', 'uv', 'μV'):
         scale = 0.001
@@ -272,7 +311,7 @@ def validate(samples, sample_rate, unit='mV', duration_s=None, rules=None):
     return {
         'signal': signal, 'sample_rate': fs, 'duration_s': duration,
         'unit': unit, 'amplitude_p995_mv': round(amp_p995, 3),
-        'warnings': [],
+        'warnings': warnings,
     }
 
 
@@ -288,7 +327,8 @@ def quality_gate(signal, sample_rate, rules=None):
     if n < 10:
         return {'ok': False, 'score': 0, 'flags': ['too_short'],
                 'metrics': {}, 'message': '波形过短，请重测'}
-    centered = [v - _median(signal) for v in signal]
+    center = _median(signal)            # 只排序一次：原写法每个样本都重排整条波形
+    centered = [v - center for v in signal]
     amp = max(abs(v) for v in centered) or 1e-9
 
     diffs = [abs(centered[i + 1] - centered[i]) for i in range(n - 1)]
@@ -395,11 +435,13 @@ def preprocess(signal, sample_rate):
 # 4. R 峰检测与节律分析
 # --------------------------------------------------------------------------
 def detect_r_peaks(signal, sample_rate, rules=None):
-    """R 峰检测：极性判定 -> 平滑 -> 自适应幅值阈值 -> 不应期 -> P/T 波抑制。
+    """R 峰检测：极性 -> 平滑 -> 局部极大值 -> R 幅值门 -> T 波守卫 -> 不应期。
 
     单导联波形可能是正向或倒置的，先按最大偏移量确定极性，再在选定极性上找
-    局部极大值；阈值取 99 分位的比例值，配合 240 ms 不应期与中位幅值过滤，
-    可以同时避开 T 波与基线抖动。规则筛查只需要 RR 间期，不要求逐搏精确。
+    局部极大值。处理顺序是重点：必须先把 P 波/基线抖动按幅值剔除，再做不应期。
+    否则一个落在 R 前约 160 ms 的 P 波会先占住不应期窗口，把真正的 R 峰挡掉，
+    整搏漏检后 RR 变成两倍，节律被判成不齐（假阳性）。T 波幅值可达 R 的
+    0.55–0.7，幅值门分不开，仍需单独的形态守卫。
     """
     rules = rules or DEFAULT_RULES
     fs = float(sample_rate)
@@ -411,68 +453,142 @@ def detect_r_peaks(signal, sample_rate, rules=None):
     pos_max = max(centered)
     neg_min = min(centered)
     polarity = 1.0 if abs(pos_max) >= abs(neg_min) else -1.0
-    y = moving_average([polarity * v for v in centered], max(3, int(0.02 * fs)))
+    cfg = rules.get('rpeak', {})
+    smoothing = max(3, int(cfg.get('smoothing_ms', 20) * fs / 1000.0))
+    y = moving_average([polarity * v for v in centered], smoothing)
     amp_ref = _percentile(y, 99)
     if amp_ref <= 0.02:
         return []
-    threshold = max(0.15 * amp_ref, 0.05)
-    refractory = max(1, int(0.24 * fs))
-    peaks = []
-    last = -refractory
+
+    # 1) 低阈值收集全部局部极大值（宁多勿漏），不应期留到幅值过滤之后
+    low = max(0.10 * amp_ref, 0.03)
+    candidates = []
     for i in range(1, n - 1):
-        if y[i] >= threshold and y[i] >= y[i - 1] and y[i] > y[i + 1] and i - last >= refractory:
-            peaks.append(i)
-            last = i
-    if len(peaks) >= 3:
-        # T 波抑制第一步：0.36 s 内只保留幅值明显更高的峰（R 波压过同一心搏的 T 波）
-        guard = max(1, int(0.36 * fs))
-        ordered = sorted(peaks, key=lambda p: y[p], reverse=True)
-        kept = []
-        for p in ordered:
-            if any(abs(p - q) < guard and y[p] < 0.7 * y[q] for q in kept):
-                continue
-            kept.append(p)
-        peaks = sorted(kept)
-        # 抑制第二步：用 75 分位幅值做 R 波参考，去掉贴近基线的伪峰
-        amps = sorted(y[p] for p in peaks)
-        r_ref = amps[int(0.75 * (len(amps) - 1))]
-        peaks = [p for p in peaks if y[p] >= 0.55 * r_ref]
+        if y[i] >= low and y[i] >= y[i - 1] and y[i] > y[i + 1]:
+            candidates.append(i)
+    if not candidates:
+        return []
+
+    # 2) R 波幅值门：取候选幅度最高四分之一的中位数作 R 参考，保留 0.45 倍以上。
+    #    P 波约为 R 的 0.15–0.2、噪声更低，会在这一步被去掉。
+    amps = sorted(y[p] for p in candidates)
+    top = amps[max(0, int(0.75 * (len(amps) - 1))):]
+    r_ref = _median(top) if top else amps[-1]
+    filtered = [p for p in candidates if y[p] >= 0.45 * r_ref]
+    candidates = filtered or candidates
+
+    # 3) T 波守卫：T 在 R 后 0.18–0.50 s。幅度上 T 经 20 ms 平滑后可达 R 的
+    #    0.55–0.75（平滑对窄 QRS 的削弱大于对宽 T 的削弱），所以幅值门放到
+    #    0.85；真正的判别靠斜率：T 的斜率不到 R 的 0.2，而同一形态的 R 波即使
+    #    落在短 RR 里，斜率比也接近 1。两者同时满足才判 T（AND 保住短 RR 真 R）。
+    guard_min = float(cfg.get('t_guard_min_s', 0.18))
+    guard_max = float(cfg.get('t_guard_max_s', 0.50))
+    amp_ratio_max = float(cfg.get('t_amp_ratio', 0.85))
+    slope_ratio_max = float(cfg.get('t_slope_ratio', 0.55))
+
+    def slope_at(index):
+        lo, hi = max(1, index - 2), min(n - 1, index + 2)
+        best = 0.0
+        for k in range(lo, hi):
+            best = max(best, abs(y[k + 1] - y[k - 1]) * 0.5)
+        return best
+
+    guarded = []
+    for p in candidates:
+        if guarded:
+            prev = guarded[-1]
+            gap = (p - prev) / fs
+            if guard_min <= gap <= guard_max:
+                amp_ratio = y[p] / max(y[prev], 1e-9)
+                slope_prev = slope_at(prev)
+                slope_ratio = slope_at(p) / slope_prev if slope_prev > 0 else 1.0
+                if amp_ratio < amp_ratio_max and slope_ratio < slope_ratio_max:
+                    continue          # 判为前一搏的 T 波
+        guarded.append(p)
+
+    # 4) 不应期去重：同一窗口内保留幅值更大的那个
+    refractory = max(1, int(cfg.get('refractory_ms', 240) * fs / 1000.0))
+    peaks = []
+    for p in guarded:
+        if peaks and p - peaks[-1] < refractory:
+            if y[p] > y[peaks[-1]]:
+                peaks[-1] = p
+            continue
+        peaks.append(p)
     return peaks
 
 
 def rr_intervals(peaks, sample_rate):
-    """RR 间期（ms），过滤明显漏检/误检。"""
+    """RR 间期（ms），保留相邻关系，只标记不合生理范围的间期。
+
+    过滤不能把序列「压平」：HRV 的相邻差分必须在同一条连续段内计算，
+    否则会把跨过被剔除间期的两个 RR 当成相邻搏动，凭空制造变异。
+    返回 dict：all（全部 RR）、values（有效 RR）、runs（连续有效段）、
+    long_pause_count（>2 s 长间歇次数）、filtered_count（被剔除个数）。
+    """
     fs = float(sample_rate)
     rr = [(peaks[i + 1] - peaks[i]) / fs * 1000.0 for i in range(len(peaks) - 1)]
     if not rr:
-        return []
+        return {'all': [], 'values': [], 'runs': [], 'long_pause_count': 0,
+                'filtered_count': 0}
     median_rr = _median(rr)
-    clean = [v for v in rr if 0.35 * median_rr <= v <= 2.0 * median_rr and 250 <= v <= 2500]
-    return clean
+    values, runs, current = [], [], []
+    long_pause = filtered = 0
+    for value in rr:
+        if value > 2000.0:
+            long_pause += 1
+        if 0.35 * median_rr <= value <= 2.0 * median_rr and 250 <= value <= 2500:
+            values.append(value)
+            current.append(value)
+        else:
+            filtered += 1
+            if current:
+                runs.append(current)
+                current = []
+    if current:
+        runs.append(current)
+    return {'all': rr, 'values': values, 'runs': runs,
+            'long_pause_count': long_pause, 'filtered_count': filtered}
 
 
 def hrv_metrics(rr_ms):
-    """时域 HRV：平均心率、SDNN、RMSSD、pNN50、RR 变异系数。"""
-    if len(rr_ms) < 3:
-        return {'count': len(rr_ms), 'mean_hr': None, 'sdnn_ms': None,
-                'rmssd_ms': None, 'pnn50': None, 'rr_cv': None,
-                'irregular_beat_ratio': None}
-    mean_rr = sum(rr_ms) / len(rr_ms)
-    var = sum((v - mean_rr) ** 2 for v in rr_ms) / (len(rr_ms) - 1)
+    """时域 HRV：平均心率、SDNN、RMSSD、pNN50、RR 变异系数。
+
+    接受 rr_intervals 的返回结构（优先）或普通 RR 列表。SDNN/RMSSD/pNN50
+    只在最长连续有效段内计算，避免跨过被剔除间期。
+    """
+    if isinstance(rr_ms, dict):
+        values = list(rr_ms.get('values') or [])
+        runs = [list(r) for r in (rr_ms.get('runs') or []) if r]
+        long_pause = int(rr_ms.get('long_pause_count') or 0)
+        filtered = int(rr_ms.get('filtered_count') or 0)
+    else:
+        values = list(rr_ms or [])
+        runs = [values] if values else []
+        long_pause = filtered = 0
+    stats = {'count': len(values), 'mean_hr': None, 'sdnn_ms': None,
+             'rmssd_ms': None, 'pnn50': None, 'rr_cv': None,
+             'irregular_beat_ratio': None, 'long_pause_count': long_pause,
+             'filtered_count': filtered}
+    segment = max(runs, key=len) if runs else []
+    if len(segment) < 3:
+        return stats
+    mean_rr = sum(segment) / len(segment)
+    var = sum((v - mean_rr) ** 2 for v in segment) / (len(segment) - 1)
     sdnn = math.sqrt(var)
-    diffs = [rr_ms[i + 1] - rr_ms[i] for i in range(len(rr_ms) - 1)]
+    diffs = [segment[i + 1] - segment[i] for i in range(len(segment) - 1)]
     rmssd = math.sqrt(sum(d * d for d in diffs) / len(diffs))
     pnn50 = sum(1 for d in diffs if abs(d) > 50) / len(diffs)
-    irregular = sum(1 for d in diffs if max(rr_ms) and abs(d) > 0.12 * mean_rr) / len(diffs)
-    return {
-        'count': len(rr_ms),
+    irregular = sum(1 for d in diffs if abs(d) > 0.12 * mean_rr) / len(diffs)
+    stats.update({
         'mean_hr': round(60000.0 / mean_rr, 1),
         'sdnn_ms': round(sdnn, 1),
         'rmssd_ms': round(rmssd, 1),
         'pnn50': round(pnn50, 3),
         'rr_cv': round(sdnn / mean_rr, 4) if mean_rr else None,
         'irregular_beat_ratio': round(irregular, 3),
-    }
+    })
+    return stats
 
 
 def rhythm_screen(metrics, rules=None):
@@ -518,8 +634,11 @@ def resample_to_length(signal, length):
     if n == length or n == 0:
         return [float(v) for v in signal]
     if np is not None:
-        src = np.linspace(0.0, 1.0, n, endpoint=False)
-        dst = np.linspace(0.0, 1.0, length, endpoint=False)
+        # 与下面的纯 Python 分支同一语义：源序列和目标序列都按 n-1 个区间
+        # 等距采样（首尾对齐）。原写法用 endpoint=False 的 n/length 步长，
+        # 会截掉尾部或重复末点，两条分支对同一输入给出不同波形。
+        src = np.linspace(0.0, float(n - 1), n)
+        dst = np.linspace(0.0, float(n - 1), length)
         return np.interp(dst, src, np.asarray(signal, dtype=float)).tolist()
     out = []
     for i in range(length):
@@ -586,6 +705,12 @@ def compare_with_baseline(rr_stats, morph, baseline, rules=None):
         na = math.sqrt(sum(a * a for a in base_morph)) or 1.0
         nb = math.sqrt(sum(b * b for b in morph)) or 1.0
         similarity = round(dot / (na * nb), 3)
+    if rr_dev is None and similarity is None:
+        # 有基线但两边没有任何可比值（缺 rr_cv 或形态维度不匹配）：
+        # 不能据此判 normal，否则「没比过」会被当成「一致」。
+        return {'available': True, 'conclusion': 'inconclusive',
+                'confidence': 0.0, 'rr_deviation': None, 'morph_similarity': None,
+                'message': '基线数据不完整，无法比对，建议重新建立基线'}
     changed = ((rr_dev is not None and rr_dev > cfg.get('rr_cv_tolerance', 0.35))
                or (similarity is not None and similarity < cfg.get('morph_similarity_min', 0.80)))
     return {
@@ -627,6 +752,11 @@ def analyze(samples, sample_rate, unit='mV', duration_s=None, baseline=None,
         'baseline_comparison': None,
         'message': quality['message'],
         'model_status': 'screening_rule_based',
+        # 校验阶段的插值等提示必须透传，否则调用方看不到数据被修补过
+        'warnings': list(validated.get('warnings') or []),
+        # 即便被拒也给出 storage 骨架，入库方无需分支判断键是否存在
+        'storage': {'sample_rate': STORAGE_SAMPLE_RATE, 'waveform': [],
+                    'model_input': [], 'morphology': None},
     }
     if not quality['ok']:
         return result

@@ -8,7 +8,7 @@
         <h2 class="mb-0"><i class="bi bi-list-check"></i> 复核任务中心</h2>
         <a class="btn btn-sm btn-outline-primary" href="{% url 'risk_center' %}">返回风险中心</a>
     </div>
-    <div class="alert alert-warning py-2 small"><i class="bi bi-info-circle"></i> {{ disclaimer }}</div>
+    <div class="alert alert-warning py-2 small"><i class="bi bi-info-circle"></i> {{ disclaimer|default:"本系统只做房颤风险筛查提示，不构成诊断；疑似必须由医生判读。" }}</div>
 
     <div class="card-custom mb-3">
         <h5><i class="bi bi-hourglass-split"></i> 待复核</h5>
@@ -62,13 +62,35 @@
 (function () {
     'use strict';
     const API_BASE = "{{ risk_api_base }}";
+    // FastAPI 的 detail 可能是字符串或数组（422 校验错误），逐条展开成文本。
+    function detailText(detail) {
+        if (Array.isArray(detail)) {
+            return detail.map(function (item) {
+                if (item && typeof item === 'object') {
+                    const loc = Array.isArray(item.loc) ? item.loc.slice(1).join('.') : '';
+                    return (loc ? loc + '：' : '') + (item.msg || JSON.stringify(item));
+                }
+                return String(item);
+            }).join('；');
+        }
+        if (detail && typeof detail === 'object') {
+            return detail.msg || detail.message || JSON.stringify(detail);
+        }
+        return detail === null || detail === undefined ? '' : String(detail);
+    }
+    function errorMessage(data, resp) {
+        const msg = detailText(data && data.detail) || detailText(data && data.message);
+        return msg || ('请求失败（HTTP ' + resp.status + '）');
+    }
     function api(path, options) {
-        const opts = Object.assign({credentials: 'same-origin', headers: {}}, options || {});
+        // 与风险中心一致：跨端口调用 8000 时必须带 Django 会话 Cookie（A3）。
+        const opts = Object.assign({credentials: 'include', headers: {}}, options || {});
         opts.headers['X-Requested-With'] = 'XMLHttpRequest';
         if (opts.body) { opts.headers['Content-Type'] = 'application/json'; }
         return fetch(API_BASE + path, opts).then(function (resp) {
-            return resp.json().then(function (data) {
-                if (!resp.ok) { throw new Error(data.detail || data.message || '请求失败'); }
+            // 非 JSON 响应（网关 502/HTML 错误页）不能抛 SyntaxError，统一文案。
+            return resp.json().catch(function () { return {}; }).then(function (data) {
+                if (!resp.ok) { throw new Error(errorMessage(data, resp)); }
                 return data;
             });
         });

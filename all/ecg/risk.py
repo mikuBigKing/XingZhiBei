@@ -96,8 +96,24 @@ DEFAULT_MODEL = {
 }
 
 
+def _deep_merge(base, override):
+    """递归合并：override 里缺的子键保留 base 的默认值。"""
+    merged = dict(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
 def load_model(path=None):
-    """读取模型 JSON；缺失/损坏时回落到先验模型（降级不崩溃）。"""
+    """读取模型 JSON；缺失/损坏时回落到先验模型（降级不崩溃）。
+
+    用递归合并而不是 dict.update：模型文件若只写了 intercept/weights 的一部分，
+    浅覆盖会把 DEFAULT_MODEL 的 reference/scale/uncertainty 子键整体替换掉，
+    缺项在 compute_p30 里会静默按 0 参考/1 缩放计算，权重含义被悄悄改变。
+    """
     model = json.loads(json.dumps(DEFAULT_MODEL))
     source = 'builtin'
     if path is not None:
@@ -107,7 +123,7 @@ def load_model(path=None):
                 with candidate.open(encoding='utf-8') as fh:
                     loaded = json.load(fh)
                 if isinstance(loaded, dict) and loaded.get('schema_version'):
-                    model.update(loaded)
+                    model = _deep_merge(model, loaded)
                     source = str(candidate)
             except (ValueError, OSError):
                 source = 'builtin (model file unreadable)'
@@ -159,8 +175,14 @@ def glucose_features(samples, now=None, window_hours=24):
             continue
         parsed.append((ts, value))
     parsed.sort(key=lambda p: p[0])
-    now = float(now) if now is not None else (parsed[-1][0] if parsed else 0.0)
-    within = [(t, v) for t, v in parsed if now - window_hours * 3600 <= t <= now + 300]
+    # now=None 时不能拿「最后一个样本时间」冒充现在：这样陈旧数据会被当成实时
+    # 证据，夜间标记也会算在错误的时间点上。缺省用真实当前时间。
+    if now is None:
+        import time as _time
+        now = _time.time()
+    now = float(now)
+    # 只取到 now 为止：未来时间戳（设备时钟漂移/脏数据）不能计入均值
+    within = [(t, v) for t, v in parsed if now - window_hours * 3600 <= t <= now]
     values = [v for _, v in within]
     result = {
         'available': len(values) >= 3, 'count': len(values),
@@ -205,22 +227,50 @@ def glucose_features(samples, now=None, window_hours=24):
     result['cv'] = round(sd / mean, 4) if mean else None
     result['drop_flag'] = 1 if (result['slope_30'] is not None and result['slope_30'] <= -0.06) else 0
     result['tir'] = round(sum(1 for v in values if 3.9 <= v <= 10.0) / len(values), 3)
-    result['hypo_count'] = sum(1 for v in values if v < 3.9)
-    from datetime import datetime
-    result['night_flag'] = 1 if datetime.fromtimestamp(now).hour in (0, 1, 2, 3, 4, 5) else 0
+    # 低血糖「事件」而不是样本点：一次持续低血糖按 30 分钟内连续样本合并为 1 次，
+    # 否则采样越密次数越多，模型权重被采样频率而不是病情驱动。
+    result['hypo_count'] = _count_hypo_events(within)
+    result['night_flag'] = 1 if _is_night(now) else 0
     # 24 小时按 5 分钟桶应有 288 个点；12 个点视为「足够」，超出按 1 计
     result['completeness'] = round(min(1.0, len(values) / 12.0), 3)
     return result
+
+
+def _count_hypo_events(points, threshold=3.9, gap_seconds=1800):
+    """把 <threshold mmol/L 的连续样本段合并成一次低血糖事件。
+
+    段内相邻样本间隔 <= gap_seconds（30 分钟）视为同一次事件；中间夹着一次
+    正常读数则结束当前事件。
+    """
+    events = 0
+    last_low_ts = None
+    for ts, value in points:
+        if value >= threshold:
+            last_low_ts = None
+            continue
+        if last_low_ts is None or ts - last_low_ts > gap_seconds:
+            events += 1
+        last_low_ts = ts
+    return events
+
+
+def _is_night(now):
+    """按项目时区（Django TIME_ZONE）判断 22:00–06:00，而非服务器本地时区。"""
+    from datetime import datetime, timezone as dt_timezone
+    from django.utils import timezone as dj_timezone
+    moment = datetime.fromtimestamp(float(now), tz=dt_timezone.utc)
+    hour = dj_timezone.localtime(moment).hour
+    return hour >= 22 or hour < 6
 
 
 # --------------------------------------------------------------------------
 # 临床信息
 # --------------------------------------------------------------------------
 def cha2ds2_va(profile):
-    """CHA2DS2-VA 评分（2024 ESC 去性别化版本，范围 0–9）。
+    """CHA2DS2-VA 评分（2024 ESC 去性别化版本，范围 0–8）。
 
     C 充血性心衰 1；H 高血压 1；A2 年龄≥75 2；D 糖尿病 1；
-    S2 卒中/TIA 2；V 血管疾病 1；A 年龄 65–74 1。
+    S2 卒中/TIA 2；V 血管疾病 1；A 年龄 65–74 1。最高 8 分。
     """
     profile = profile or {}
     score = 0
@@ -229,6 +279,11 @@ def cha2ds2_va(profile):
     if profile.get('hypertension'):
         score += 1
     age = profile.get('age')
+    try:
+        # profile 可能来自前端表单/JSON，age 是字符串 "72" 时直接比较会 TypeError
+        age = float(age) if age is not None else None
+    except (TypeError, ValueError):
+        age = None
     if age is not None:
         if age >= 75:
             score += 2
@@ -240,7 +295,7 @@ def cha2ds2_va(profile):
         score += 2
     if profile.get('vascular_disease'):
         score += 1
-    return min(9, score)
+    return min(8, score)
 
 
 def build_features(glucose, profile=None, hr_context=None, baseline=None,
@@ -291,7 +346,17 @@ def compute_p30(features, model=None):
         if value is None:
             missing.append(name)
             continue
-        z = (float(value) - float(reference.get(name, 0.0))) / float(scale.get(name, 1.0) or 1.0)
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            missing.append(name)
+            continue
+        if not math.isfinite(numeric):
+            # NaN/inf 会让整条 logit 变成 NaN 或溢出，按缺失处理
+            missing.append(name)
+            continue
+        value = numeric
+        z = (value - float(reference.get(name, 0.0))) / float(scale.get(name, 1.0) or 1.0)
         contribution = float(weights.get(name, 0.0)) * z
         logit += contribution
         contributions.append({
@@ -301,6 +366,9 @@ def compute_p30(features, model=None):
             'direction': 'increase' if contribution > 0 else 'decrease',
         })
 
+    # 极端特征组合会把 logit 推到几百，exp 直接 OverflowError；裁剪到 ±30 后
+    # sigmoid 与 0/1 的差异低于双精度分辨率，数值与语义都不受影响。
+    logit = min(30.0, max(-30.0, logit))
     p = 1.0 / (1.0 + math.exp(-logit))
     completeness = _completeness(features)
     unc = model.get('uncertainty', {})
@@ -325,7 +393,9 @@ def compute_p30(features, model=None):
 
 
 def _completeness(features):
-    core = ['glucose_cv', 'tir_24h', 'glucose_mean_30', 'heart_rate', 'cha2ds2_va']
+    # cha2ds2_va 由 build_features 从 profile 计算，恒有值（哪怕 profile 为空也为 0），
+    # 放进核心集会把完整度永久抬高 20%；改用真正可能缺失的字段。
+    core = ['glucose_cv', 'tir_24h', 'glucose_mean_30', 'heart_rate', 'age']
     present = sum(1 for k in core if features.get(k) is not None)
     return round(present / len(core), 3)
 

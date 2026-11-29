@@ -13,15 +13,17 @@
 运行时需能找到 all/ 目录（通过路径推导，不依赖当前工作目录）。
 """
 import logging
+import math
 import os
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, Depends, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 # ============================================================
 # 挂载 Django 主系统（唯一数据源 / 业务主干）
@@ -48,6 +50,12 @@ _HASH_SESSION_KEY = "_auth_user_hash"
 _AUTH_BACKEND = "django.contrib.auth.backends.ModelBackend"
 
 logger = logging.getLogger("glucose_api")
+
+# 所有对外响应的统一合规声明（P2-16）：只能表述为筛查提示。
+DISCLAIMER = "筛查提示，不构成诊断；疑似需由医生判读"
+
+# 单次请求的样本硬上限（契约值）：波形上传与血糖批次共用。
+MAX_BATCH_SAMPLES = 200000
 
 
 def _reset_db_connections():
@@ -79,12 +87,33 @@ app = FastAPI(
 )
 
 
-ALLOWED_ORIGINS = [
-    o.strip() for o in os.environ.get(
-        "GLUCOSE_ALLOWED_ORIGINS",
-        "http://127.0.0.1:5173,http://localhost:5173",
-    ).split(",") if o.strip()
-]
+def _split_origins(raw):
+    """逗号分隔的 Origin 白名单：去尾部斜杠，并拒绝通配符。
+
+    allow_credentials=True 时浏览器不接受 Access-Control-Allow-Origin: *，
+    因此通配符必须丢掉，只回显白名单里的具体 Origin。
+    """
+    origins = []
+    for item in (raw or "").split(","):
+        origin = item.strip().rstrip("/")
+        if not origin:
+            continue
+        if origin == "*":
+            logger.warning("忽略通配符 Origin：allow_credentials=True 时必须回显具体来源")
+            continue
+        if origin not in origins:
+            origins.append(origin)
+    return origins
+
+
+# 本地开发默认放行 5173；生产（DJANGO_DEBUG=0）不再默认带开发端口，
+# 只认 GLUCOSE_ALLOWED_ORIGINS 与 Django CSRF_TRUSTED_ORIGINS 显式配置的来源。
+_DEFAULT_ORIGINS = (
+    "http://127.0.0.1:5173,http://localhost:5173" if _DEBUG else ""
+)
+ALLOWED_ORIGINS = _split_origins(
+    os.environ.get("GLUCOSE_ALLOWED_ORIGINS", _DEFAULT_ORIGINS)
+)
 
 # Django 页面（8001 直连，或 nginx 8443 同源部署）也会直接调用本服务的 /api/*：
 # 把 Django 的 CSRF_TRUSTED_ORIGINS 并入白名单，否则 same_origin_write_guard
@@ -92,9 +121,9 @@ ALLOWED_ORIGINS = [
 try:
     from django.conf import settings as _django_settings  # noqa: E402  （health_core 已完成 setup）
     for _origin in (getattr(_django_settings, "CSRF_TRUSTED_ORIGINS", []) or []):
-        _origin = (_origin or "").strip()
-        if _origin and _origin not in ALLOWED_ORIGINS:
-            ALLOWED_ORIGINS.append(_origin)
+        for _one in _split_origins(_origin):
+            if _one not in ALLOWED_ORIGINS:
+                ALLOWED_ORIGINS.append(_one)
 except Exception:  # 配置读取失败不能阻止服务启动，退化为仅环境变量白名单
     logger.warning("合并 Django CSRF_TRUSTED_ORIGINS 到 CORS 白名单失败", exc_info=True)
 
@@ -110,6 +139,13 @@ async def security_headers(request: Request, call_next):
         "Permissions-Policy", "geolocation=(), microphone=(), camera=()"
     )
     return response
+
+
+def _origin_allowed(request: Request, origin: str) -> bool:
+    """Origin 校验：白名单命中，或与本次请求同源（同源部署无需额外配置）。"""
+    if origin.rstrip("/") in ALLOWED_ORIGINS:
+        return True
+    return origin.rstrip("/") == f"{request.url.scheme}://{request.url.netloc}"
 
 
 @app.middleware("http")
@@ -129,7 +165,7 @@ async def same_origin_write_guard(request: Request, call_next):
                 content={"detail": "缺少 X-Requested-With 头，拒绝跨站写请求"},
             )
         origin = request.headers.get("origin")
-        if origin and origin not in ALLOWED_ORIGINS:
+        if origin and not _origin_allowed(request, origin):
             return JSONResponse(
                 status_code=403,
                 content={"detail": "请求来源不在允许列表内"},
@@ -139,6 +175,8 @@ async def same_origin_write_guard(request: Request, call_next):
 
 # CORS 必须后添加：Starlette 中后添加的中间件位于更外层，
 # 这样上面的 403 响应与 OPTIONS 预检都会带上 CORS 头。
+# allow_origins 是显式列表（绝不含 *）：带 Cookie 时必须回显请求头里的 Origin，
+# 浏览器才会接受 allow-credentials=True 的响应（P2-13）。
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -329,14 +367,14 @@ def home():
 
 @app.get("/health")
 def health():
-    import model_registry
+    """匿名存活探针：只返回布尔就绪态。
+
+    模型/权重的异常明细（model_registry.describe / MODEL_LOAD_ERRORS）包含
+    内部路径与哈希，匿名接口不返回，避免信息泄露（P2-08）。
+    """
     return {
         "status": "ok",
-        "models_loaded": hc.classifier is not None and hc.regressor is not None,
-        "model_integrity": model_registry.describe(),
-        "model_load_errors": hc.MODEL_LOAD_ERRORS,
-        "input_cooldown": INPUT_COOLDOWN,
-        "alarm_cooldown": ALARM_COOLDOWN,
+        "model_ready": hc.classifier is not None and hc.regressor is not None,
     }
 
 
@@ -438,17 +476,22 @@ from ecg import signal as ecg_signal  # noqa: E402
 def _device_or_session_user(request: Request):
     token = request.headers.get("x-device-token")
     if token:
-        user = risk_core.resolve_device_token(token)
+        user = risk_core.resolve_device_token(token, required_scope="ecg:upload")
         if user is None:
-            raise HTTPException(status_code=401, detail="设备令牌无效或已吊销")
+            raise HTTPException(status_code=401,
+                                detail="设备令牌无效、已吊销、已过期或缺少 ecg:upload 权限")
         return user
     return require_user(request)
 
 
 def _parse_sampled_at(raw):
+    """解析采集时间，并限制在 [now-7 天, now+5 分钟]。
+
+    未来时间会污染「近 7 天疑似事件」统计，过旧时间没有筛查意义，两者都按
+    非法参数 400 拒绝；不带时区的输入沿用项目时区补全（P2-04）。
+    """
     if not raw:
         return None
-    from datetime import datetime
     from django.utils import timezone as dj_timezone
     try:
         value = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
@@ -456,7 +499,38 @@ def _parse_sampled_at(raw):
         raise HTTPException(status_code=400, detail="sampled_at 必须是 ISO 8601 时间")
     if dj_timezone.is_naive(value):
         value = dj_timezone.make_aware(value)
+    now = dj_timezone.now()
+    if value > now + timedelta(minutes=5):
+        raise HTTPException(
+            status_code=400, detail="sampled_at 不能晚于当前时间 5 分钟以上"
+        )
+    if value < now - timedelta(days=7):
+        raise HTTPException(status_code=400, detail="sampled_at 不能早于 7 天前")
     return value
+
+
+# 幅值单位白名单（契约：mV / uV / V）；同时接受大小写与 µ 变体，统一成
+# ecg.signal 认识的写法；未知单位直接 400，绝不静默按 mV 处理（P2-03）。
+_ECG_UNIT_ALIASES = {
+    "mv": "mV", "uv": "uV", "µv": "uV", "μv": "uV", "v": "V",
+}
+# 血糖单位白名单：只接受 mmol/L 与 mg/dL 两类，未知单位 400（P2-03）。
+_GLUCOSE_UNIT_ALIASES = {
+    "mmol/l": "mmol/L", "mmol": "mmol/L",
+    "mg/dl": "mg/dL", "mgdl": "mg/dL",
+}
+
+
+def _normalize_unit(raw, aliases, label):
+    key = (raw or "").strip().lower()
+    unit = aliases.get(key)
+    if unit is None:
+        allowed = " / ".join(sorted(set(aliases.values())))
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label} unit 不支持：{raw!r}，请使用 {allowed}",
+        )
+    return unit
 
 
 class EcgUploadInput(BaseModel):
@@ -475,20 +549,37 @@ class EcgUploadInput(BaseModel):
 
 @app.post("/api/ecg/upload")
 def ecg_upload(data: EcgUploadInput, request: Request):
-    """上传单导联心电：同步质量门控 + 节律筛查 + 基线比对 + 等级更新。"""
+    """上传单导联心电：同步质量门控 + 节律筛查 + 基线比对 + 等级更新。
+
+    质量不合格也返回 200：记录已落库（status='rejected'），由前端按
+    status/ok 提示重测；只有请求本身不合法（单位 / 时间 / 样本数）才 4xx。
+    """
     user = _device_or_session_user(request)
     _reset_db_connections()
+    unit = _normalize_unit(data.unit, _ECG_UNIT_ALIASES, "心电幅值")
+    if isinstance(data.samples, list) and len(data.samples) > MAX_BATCH_SAMPLES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"波形样本数超过上限 {MAX_BATCH_SAMPLES}，请重测或分段上传",
+        )
     try:
         samples = ecg_signal.parse_samples(data.samples)
     except ecg_signal.SignalValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    if len(samples) > MAX_BATCH_SAMPLES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"波形样本数超过上限 {MAX_BATCH_SAMPLES}，请重测或分段上传",
+        )
     result = risk_core.ingest_ecg(
-        user, samples, data.sample_rate, unit=data.unit, device_id=data.device_id,
+        user, samples, data.sample_rate, unit=unit, device_id=data.device_id,
         sampled_at=_parse_sampled_at(data.sampled_at), source=data.source,
         duration_s=data.duration_s, lead_count=data.lead_count, notes=data.notes,
     )
-    status_code = 200 if result.get("ok") else 422
-    return JSONResponse(status_code=status_code, content=result)
+    result.setdefault("disclaimer", DISCLAIMER)
+    # 质量不合格 = 记录已落库但 status='rejected'，属于业务结果而不是请求错误，
+    # 与接口文档「200 + status」一致（不再返回 422，P2-01）。
+    return JSONResponse(status_code=200, content=result)
 
 
 @app.post("/api/ecg/{record_id}/analyze")
@@ -501,7 +592,9 @@ def ecg_analyze(record_id: int, request: Request):
     if record is None:
         raise HTTPException(status_code=404, detail="心电记录不存在")
     result = risk_core.reanalyze_record(user, record)
-    return JSONResponse(status_code=200 if result.get("ok") else 422, content=result)
+    result.setdefault("disclaimer", DISCLAIMER)
+    # 重算后质量仍不合格同样只是业务结果（200）；只有波形缺失才是 400。
+    return JSONResponse(status_code=200 if result.get("record") else 400, content=result)
 
 
 @app.get("/api/ecg/{record_id}")
@@ -513,7 +606,8 @@ def ecg_detail(record_id: int, request: Request):
     if record is None:
         raise HTTPException(status_code=404, detail="心电记录不存在")
     return {"status": "success",
-            "record": risk_core.ecg_record_dict(record, include_metrics=True)}
+            "record": risk_core.ecg_record_dict(record, include_metrics=True),
+            "disclaimer": DISCLAIMER}
 
 
 @app.get("/api/ecg/{record_id}/waveform")
@@ -528,7 +622,7 @@ def ecg_waveform(record_id: int, request: Request):
     payload = risk_core.waveform_payload(record)
     if not payload.get("samples"):
         raise HTTPException(status_code=404, detail="该记录没有可用的波形数据")
-    return {"status": "success", **payload}
+    return {"status": "success", "disclaimer": DISCLAIMER, **payload}
 
 
 @app.post("/api/ecg/{record_id}/baseline")
@@ -541,6 +635,7 @@ def ecg_baseline(record_id: int, request: Request):
     if record is None:
         raise HTTPException(status_code=404, detail="心电记录不存在")
     result = risk_core.set_baseline(user, record)
+    result.setdefault("disclaimer", DISCLAIMER)
     return JSONResponse(status_code=200 if result.get("ok") else 400, content=result)
 
 
@@ -550,12 +645,15 @@ class RiskSample(BaseModel):
 
 
 class RiskAssessInput(BaseModel):
-    samples: list[RiskSample] | None = None
+    samples: list[RiskSample] | None = Field(default=None, max_length=MAX_BATCH_SAMPLES)
     unit: str = Field(default="mmol/L", max_length=12)
     hr_context: dict | None = None
-    red_flags: list[str] | None = None
-    weak_evidence: list[str] | None = None
-    ecg_conclusion: str | None = None
+    # 红旗 / 弱证据来自客户端，服务端只用已知代码，并限制个数与长度
+    # （P2-05 只做防御性处理，是否可信需产品决策）。
+    red_flags: list[str] | None = Field(default=None, max_length=20)
+    weak_evidence: list[str] | None = Field(default=None, max_length=20)
+    ecg_conclusion: str | None = Field(default=None, max_length=32)
+    # False = 纯计算：不写快照 / 等级 / 复核任务 / 告警（契约 B7）。
     persist: bool = True
 
 
@@ -564,24 +662,31 @@ def risk_assess(data: RiskAssessInput, request: Request):
     """提交血糖批次，返回 p30 + 置信区间 + 证据等级 + Top-3 归因 + 当前等级。"""
     user = require_user(request)
     _reset_db_connections()
+    unit = _normalize_unit(data.unit, _GLUCOSE_UNIT_ALIASES, "血糖")
     samples = None
     if data.samples:
-        import time as _time
-        now_ts = _time.time()
+        now_ts = time.time()
         samples = []
         step = 300.0
         for i, item in enumerate(data.samples):
             value = float(item.value)
-            if data.unit.lower() in ("mg/dl", "mgdl"):
+            if not math.isfinite(value):
+                raise HTTPException(
+                    status_code=400, detail="samples 含非有限数值（NaN/Infinity）"
+                )
+            if unit == "mg/dL":
                 value = value / 18.0
             ts = item.t if item.t is not None else now_ts - (len(data.samples) - 1 - i) * step
             samples.append((ts, value))
+    # persist 必须原样透传：persist=False 时 risk_core.grade 只做纯计算（B7）。
     result = risk_core.assess_risk(
         user, samples=samples, hr_context=data.hr_context, persist=data.persist,
         red_flags=data.red_flags, weak_evidence=data.weak_evidence,
         ecg_conclusion=data.ecg_conclusion, source="api",
     )
-    return {"status": "success", **result}
+    payload = {"status": "success", **result}
+    payload.setdefault("disclaimer", DISCLAIMER)
+    return payload
 
 
 @app.get("/api/risk/current")
@@ -589,7 +694,7 @@ def risk_current(request: Request):
     user = require_user(request)
     _reset_db_connections()
     return {"status": "success", "state": risk_core.current_state(user),
-            "disclaimer": "筛查提示，不构成诊断；疑似需由医生判读"}
+            "disclaimer": DISCLAIMER}
 
 
 @app.get("/api/risk/history")
@@ -598,14 +703,27 @@ def risk_history(request: Request, hours: int = 24):
     _reset_db_connections()
     hours = max(1, min(hours, 24 * 30))
     return {"status": "success", "hours": hours,
-            "points": risk_core.risk_history(user, hours=hours)}
+            "points": risk_core.risk_history(user, hours=hours),
+            "disclaimer": DISCLAIMER}
 
 
 @app.get("/api/risk/config")
 def risk_config_get(request: Request):
     require_user(request)
     _reset_db_connections()
-    return {"status": "success", "config": risk_core.get_config(refresh=True)}
+    return {"status": "success", "config": risk_core.get_config(refresh=True),
+            "disclaimer": DISCLAIMER}
+
+
+def _split_error_detail(exc):
+    """把 ValueError("; ".join(errors)) 拆成逐条明细；detail 必须是列表（B8）。"""
+    raw = exc.args[0] if exc.args else ""
+    if isinstance(raw, (list, tuple)):
+        parts = [str(part).strip() for part in raw]
+        return [part for part in parts if part] or ["配置校验失败"]
+    raw = str(raw) or "配置校验失败"
+    parts = [part.strip() for part in raw.replace("；", ";").split(";")]
+    return [part for part in parts if part] or [raw]
 
 
 @app.put("/api/risk/config")
@@ -618,26 +736,50 @@ def risk_config_put(payload: dict, request: Request):
     try:
         result = risk_core.update_config(payload, user=user)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    return {"status": "success", **result}
+        # 契约：值域错误返回 400 + {"detail": [...]}，前端逐条展示；
+        # risk_core 抛的是 ValueError("; ".join(errors))，这里拆回列表。
+        raise HTTPException(status_code=400, detail=_split_error_detail(exc))
+    response = {"status": "success", **result}
+    response.setdefault("disclaimer", DISCLAIMER)
+    return response
 
 
 @app.get("/api/risk/profile")
 def risk_profile_get(request: Request):
     user = require_user(request)
     _reset_db_connections()
-    return {"status": "success", "profile": risk_core.profile_dict(user)}
+    return {"status": "success", "profile": risk_core.profile_dict(user),
+            "disclaimer": DISCLAIMER}
+
+
+class RiskProfileInput(BaseModel):
+    """临床资料只接受已知字段；越界值在请求解析阶段就被拒绝（P2-06）。
+
+    age 0–120、diabetes_years 0–80、hba1c 3–20、bmi 10–60；布尔必须是真布尔；
+    未知字段直接 422（extra=forbid），不再「静默丢字段」。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    age: int | None = Field(default=None, ge=0, le=120)
+    diabetes_years: int | None = Field(default=None, ge=0, le=80)
+    hba1c: float | None = Field(default=None, ge=3, le=20)
+    bmi: float | None = Field(default=None, ge=10, le=60)
+    hypertension: StrictBool | None = None
+    heart_failure: StrictBool | None = None
+    stroke: StrictBool | None = None
+    vascular_disease: StrictBool | None = None
+    osa: StrictBool | None = None
 
 
 @app.put("/api/risk/profile")
-def risk_profile_put(payload: dict, request: Request):
+def risk_profile_put(data: RiskProfileInput, request: Request):
     user = require_user(request)
     _reset_db_connections()
-    allowed = {"age", "diabetes_years", "hba1c", "hypertension", "heart_failure",
-               "stroke", "vascular_disease", "osa", "bmi"}
-    values = {k: v for k, v in (payload or {}).items() if k in allowed}
+    values = data.model_dump(exclude_none=True, exclude_unset=True)
     risk_core.update_profile(user, **values)
-    return {"status": "success", "profile": risk_core.profile_dict(user)}
+    return {"status": "success", "profile": risk_core.profile_dict(user),
+            "disclaimer": DISCLAIMER}
 
 
 @app.get("/api/recheck/tasks")
@@ -654,19 +796,26 @@ def recheck_tasks(request: Request):
             "channels": task.channels, "note": task.note,
             "overdue": task.due_at <= now,
         })
-    return {"status": "success", "tasks": rows}
+    return {"status": "success", "tasks": rows, "disclaimer": DISCLAIMER}
+
+
+class RecheckDoneInput(BaseModel):
+    # 与 RecheckTask / RecheckEvent 的 max_length=200 对齐：超长备注入口即 422，
+    # 而不是在 risk_core 里悄悄截断（P2-14）。
+    note: str = Field(default="", max_length=200)
 
 
 @app.post("/api/recheck/{task_id}/done")
-def recheck_done(task_id: int, request: Request, payload: dict | None = None):
+def recheck_done(task_id: int, request: Request, data: RecheckDoneInput | None = None):
     user = require_user(request)
     _reset_db_connections()
     from diagnosis.models import RecheckTask
     task = RecheckTask.objects.filter(pk=task_id, user=user).first()
     if task is None:
         raise HTTPException(status_code=404, detail="复核任务不存在")
-    note = (payload or {}).get("note", "") if isinstance(payload, dict) else ""
+    note = data.note if data is not None else ""
     result = risk_core.complete_recheck(task, user=user, note=note)
+    result.setdefault("disclaimer", DISCLAIMER)
     return JSONResponse(status_code=200 if result.get("ok") else 400, content=result)
 
 
@@ -676,9 +825,11 @@ def org_risk_board(request: Request):
     user = require_user(request)
     _reset_db_connections()
     try:
-        return {"status": "success", **risk_core.org_risk_board(user)}
+        board = risk_core.org_risk_board(user)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+    board.setdefault("disclaimer", DISCLAIMER)
+    return {"status": "success", **board}
 
 
 # ============================================================

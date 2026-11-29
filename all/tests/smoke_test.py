@@ -19,19 +19,30 @@ import django  # noqa: E402
 
 django.setup()
 
+import model_registry  # noqa: E402
 from ecg import risk as risk_engine  # noqa: E402
 from ecg import signal as ecg_signal  # noqa: E402
 
 problems = []
 
-rules, source = ecg_signal.load_rules()
+# 必须显式传入登记过的文件路径，否则 load_rules() 只返回内置默认值，
+# 「规则文件损坏/篡改」会被默认值掩盖（原冒烟测试的假绿缺陷）。
+rules_path = model_registry.checked_path('ecg_quality_rules.json')
+rules, source = ecg_signal.load_rules(rules_path)
 print(f'心电规则: {source}')
+if str(rules_path) != str(source):
+    problems.append(f'心电规则未从登记文件加载: {source}')
 if not rules.get('quality') or not rules.get('af_screen'):
     problems.append('心电规则缺少 quality / af_screen 段')
 
-model, model_source = risk_engine.load_model()
+model_path = model_registry.checked_path('risk30_logistic.json')
+model, model_source = risk_engine.load_model(model_path)
 print(f'风险模型: {model_source} version={model.get("version")} '
       f'trained={risk_engine.has_trained_weights(model)}')
+if str(model_path) != str(model_source):
+    problems.append(f'风险模型未从登记文件加载: {model_source}')
+if not model.get('version'):
+    problems.append('风险模型缺少 version')
 if len(model.get('weights', {})) != len(risk_engine.FEATURE_ORDER):
     problems.append('风险模型权重维度与 FEATURE_ORDER 不一致')
 if risk_engine.has_trained_weights(model):

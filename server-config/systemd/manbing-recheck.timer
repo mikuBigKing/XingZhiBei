@@ -3,11 +3,12 @@ Description=每 5 分钟触发一次房颤风险复核扫描
 Documentation=file:///srv/manbing/current/README.md
 
 [Timer]
-# 开机 2 分钟后起第一次，之后每 5 分钟一次；短暂宕机后补跑一次。
+# 开机 2 分钟后起第一次，之后每 5 分钟一次。
+# 注意：OnBootSec/OnUnitActiveSec 是单调计时器，Persistent=true 对它们无意义（只对 OnCalendar 生效），
+# 因此不设置 Persistent；短暂宕机后由开机后的 OnBootSec 自动补跑一次。
 OnBootSec=2min
 OnUnitActiveSec=5min
 AccuracySec=30s
-Persistent=true
 Unit=manbing-recheck.service
 
 [Install]

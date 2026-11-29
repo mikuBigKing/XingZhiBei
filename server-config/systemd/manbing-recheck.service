@@ -1,14 +1,14 @@
 [Unit]
 Description=溯光守律 · 30 分钟房颤风险复核扫描（单次）
-Documentation=file:///srv/manbing/current/README.md
-After=network-online.target manbing-django.service
+Documentation=file:///srv/manbing/releases/current/README.md
+After=network-online.target postgresql.service manbing-django.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 User=manbing
 Group=manbing
-WorkingDirectory=/srv/manbing/current/all
+WorkingDirectory=/srv/manbing/releases/current/all
 # .env 里是 DJANGO_DEBUG / DJANGO_SECRET_KEY / DJANGO_FIELD_ENCRYPTION_KEY 等。
 # 注意：不要用本地文件覆盖服务器的 shared/.env（密钥一旦变，历史密文永久解不开）。
 EnvironmentFile=/srv/manbing/shared/.env

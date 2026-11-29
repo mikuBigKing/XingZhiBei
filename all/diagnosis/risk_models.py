@@ -32,6 +32,7 @@ class EcgRecord(models.Model):
     SOURCE_CHOICES = [
         ('device', '手持设备'),
         ('manual', '手工导入'),
+        ('api', '接口上传'),
         ('demo', '演示数据'),
     ]
 
@@ -98,6 +99,9 @@ class EcgBaseline(models.Model):
         ordering = ['-version']
         constraints = [
             models.UniqueConstraint(fields=['user', 'version'], name='uniq_ecg_baseline_version'),
+            # 每用户最多一条 is_current=True，防止并发/后台误操作出现多条「当前基线」
+            models.UniqueConstraint(fields=['user'], condition=models.Q(is_current=True),
+                                    name='uniq_ecg_baseline_current'),
         ]
 
     def __str__(self):
@@ -130,7 +134,8 @@ class RiskSnapshot(models.Model):
     """一次 p30 评估的结果（每 5 分钟滚动计算，建议 15 分钟落一条）。"""
 
     EVIDENCE_CHOICES = [('strong', '强'), ('weak', '弱'), ('insufficient', '不足')]
-    SOURCE_CHOICES = [('auto', '定时滚动'), ('ecg', '心电上传触发'), ('manual', '用户手动')]
+    SOURCE_CHOICES = [('auto', '定时滚动'), ('api', '接口轮询'),
+                      ('ecg', '心电上传触发'), ('manual', '用户手动')]
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='risk_snapshots')
     assessed_at = models.DateTimeField(default=timezone.now, db_index=True)
@@ -160,8 +165,8 @@ class RiskLevelState(models.Model):
 
     LEVEL_CHOICES = [('low', '低风险'), ('medium', '中风险'), ('high', '高风险')]
     SOURCE_CHOICES = [
-        ('model', '模型评估'), ('ecg', '心电筛查'), ('rule', '临床规则'),
-        ('manual', '人工调整'), ('init', '首次定级'),
+        ('model', '模型评估'), ('api', '接口评估'), ('ecg', '心电筛查'),
+        ('rule', '临床规则'), ('manual', '人工调整'), ('init', '首次定级'),
     ]
 
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='risk_state')
@@ -173,6 +178,8 @@ class RiskLevelState(models.Model):
     next_recheck_at = models.DateTimeField(null=True, blank=True)
     pending_level = models.CharField(max_length=10, blank=True)
     confirm_streak = models.PositiveSmallIntegerField(default=0)
+    # 降级驻留计时起点：同一等级区间内首次出现降级方向时写入，升级/降级后清空
+    stable_since = models.DateTimeField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -229,6 +236,7 @@ class RecheckEvent(models.Model):
         ('reminded', '已提醒'),
         ('escalated', '等级升级'),
         ('downgraded', '等级下调'),
+        ('missed', '已错过'),
     ]
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='recheck_events')
@@ -277,6 +285,7 @@ class DeviceToken(models.Model):
     created_at = models.DateTimeField(default=timezone.now)
     last_used_at = models.DateTimeField(null=True, blank=True)
     revoked_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)   # 空 = 历史令牌不设过期
 
     class Meta:
         ordering = ['-created_at']

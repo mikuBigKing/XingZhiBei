@@ -101,8 +101,8 @@
     },
     {
       "file": "ecg_quality_rules.json",
-      "sha256": "4cbf0458ce91a9df12002576055e6cc65236945baa4538123a8d617de973bea8",
-      "size": 712,
+      "sha256": "53e04dd431dc108c7d280b8ae545739ee9b4d78baa58aa2b90d712f902a607d0",
+      "size": 884,
       "role": "ecg_rules",
       "spec": "ECG 波形校验 / 质量门控 / 节律筛查 / 基线比对阈值（JSON 配置，非权重）",
       "trainer": "人工维护",

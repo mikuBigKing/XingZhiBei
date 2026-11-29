@@ -8,23 +8,60 @@
 - 加密字段不可做数据库内容检索（密文 icontains 无意义），admin 搜索需避开。
 - 生成密钥：python all/manage.py genfieldkey
 """
+import logging
 import os
 
 from cryptography.fernet import Fernet, InvalidToken
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.db import models
 
 ENV_KEY = 'DJANGO_FIELD_ENCRYPTION_KEY'
 _fernet = None
 _fernet_resolved = False
 
+logger = logging.getLogger('diagnosis.crypto')
+
 
 def _resolve_fernet():
     global _fernet, _fernet_resolved
     if not _fernet_resolved:
         raw = os.environ.get(ENV_KEY, '').strip()
-        _fernet = Fernet(raw.encode()) if raw else None
+        if not raw:
+            _fernet = None
+        else:
+            try:
+                _fernet = Fernet(raw.encode())
+            except (ValueError, TypeError, OSError) as exc:
+                # 坏密钥不再每次调用都抛底层 base64 异常：DEBUG 退化为明文并告警，
+                # 生产直接拒绝启动（避免「以为加密了、实际明文落库」）。
+                if not settings.DEBUG:
+                    raise ImproperlyConfigured(
+                        'DJANGO_FIELD_ENCRYPTION_KEY 不是合法的 Fernet 密钥（需 urlsafe base64 的 32 字节），'
+                        '生产环境拒绝以明文存储敏感字段'
+                    ) from exc
+                logger.warning('DJANGO_FIELD_ENCRYPTION_KEY 不是合法的 Fernet 密钥，'
+                               '开发环境已退化为明文存储：%s', exc)
+                _fernet = None
         _fernet_resolved = True
     return _fernet
+
+
+def assert_configured():
+    """启动自检：生产（DEBUG=False）必须配置加密密钥，否则拒绝启动。
+
+    返回 True 表示已启用加密；DEBUG 下未配置返回 False（仅告警）。
+    """
+    if _resolve_fernet() is not None:
+        return True
+    if settings.DEBUG:
+        logger.warning('未配置 DJANGO_FIELD_ENCRYPTION_KEY，敏感字段（随访内容/波形）'
+                       '将以明文存储；仅限开发/演示环境')
+        return False
+    raise ImproperlyConfigured(
+        '生产环境必须配置 DJANGO_FIELD_ENCRYPTION_KEY（Fernet 密钥），'
+        '否则随访内容与心电波形会明文落库；生成方式：python all/manage.py genfieldkey'
+    )
 
 
 def reset_for_tests():
@@ -55,7 +92,9 @@ def decrypt_text(value):
         return value
     try:
         return f.decrypt(value.encode()).decode()
-    except (InvalidToken, ValueError):
+    except (InvalidToken, ValueError) as exc:
+        # 解密失败留痕：密钥轮换/错密钥时表现为「数据不见了」，必须能排查
+        logger.warning('敏感字段解密失败，按原始内容返回（可能为历史明文或密钥不匹配）：%s', exc)
         return value
 
 
@@ -76,7 +115,8 @@ def decrypt_bytes(data):
         return bytes(data)
     try:
         return f.decrypt(bytes(data))
-    except (InvalidToken, ValueError):
+    except (InvalidToken, ValueError) as exc:
+        logger.warning('二进制字段解密失败，按原始内容返回（可能为历史明文或密钥不匹配）：%s', exc)
         return bytes(data)
 
 

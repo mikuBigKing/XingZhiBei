@@ -23,6 +23,14 @@
       220
     ]
   },
+  "rpeak": {
+    "smoothing_ms": 20,
+    "refractory_ms": 240,
+    "t_guard_min_s": 0.18,
+    "t_guard_max_s": 0.5,
+    "t_amp_ratio": 0.85,
+    "t_slope_ratio": 0.55
+  },
   "af_screen": {
     "rr_cv_min": 0.12,
     "rmssd_ms_min": 90,

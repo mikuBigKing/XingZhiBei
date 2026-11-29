@@ -18,11 +18,14 @@ logger = logging.getLogger('core')
 DISCLAIMER = '本系统只做房颤风险筛查提示，不构成诊断；疑似必须由医生判读。'
 
 
-def _safe(fn, default):
+def _safe(fn, default, errors=None):
+    """读取单块数据；失败时记日志并登记，页面据此提示「部分数据读取失败」。"""
     try:
         return fn()
     except Exception:
         logger.warning('风险中心数据读取失败', exc_info=True)
+        if errors is not None:
+            errors.append(1)
         return default
 
 
@@ -62,14 +65,16 @@ def _ecg_rows(user, limit=5):
 def risk_center(request):
     """个人风险中心：当前等级、p30 曲线、心电上传、复核任务、临床资料。"""
     user = request.user
-    state = _safe(lambda: risk_core.current_state(user), {})
+    errors = []
+    state = _safe(lambda: risk_core.current_state(user), {}, errors=errors)
     context = {
         'state': state,
-        'profile': _safe(lambda: risk_core.profile_dict(user), {}),
-        'tasks': _safe(lambda: _task_rows(user), []),
-        'history': _safe(lambda: risk_core.risk_history(user, hours=24), []),
-        'ecgs': _safe(lambda: _ecg_rows(user), []),
-        'config': _safe(lambda: risk_core.get_config(), {}),
+        'profile': _safe(lambda: risk_core.profile_dict(user), {}, errors=errors),
+        'tasks': _safe(lambda: _task_rows(user), [], errors=errors),
+        'history': _safe(lambda: risk_core.risk_history(user, hours=24), [], errors=errors),
+        'ecgs': _safe(lambda: _ecg_rows(user), [], errors=errors),
+        'config': _safe(lambda: risk_core.get_config(), {}, errors=errors),
+        'data_error': bool(errors),
         'risk_api_base': getattr(settings, 'RISK_API_BASE', ''),
         'can_edit_config': bool(user.is_staff or user.is_superuser),
         'disclaimer': DISCLAIMER,
@@ -109,9 +114,12 @@ def risk_board(request):
     user = request.user
     if get_org_membership(user) is None:
         return redirect('risk_center')
-    board = _safe(lambda: risk_core.org_risk_board(user), {'rows': [], 'count': 0, 'org': ''})
+    errors = []
+    board = _safe(lambda: risk_core.org_risk_board(user),
+                  {'rows': [], 'count': 0, 'org': ''}, errors=errors)
     context = {
         'board': board,
+        'data_error': bool(errors),
         'risk_api_base': getattr(settings, 'RISK_API_BASE', ''),
         'disclaimer': DISCLAIMER,
     }

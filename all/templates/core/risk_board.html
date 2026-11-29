@@ -10,7 +10,10 @@
         </h2>
         <small class="text-muted">只显示 ResidentAuthorization 授权范围内的居民；姓名已脱敏</small>
     </div>
-    <div class="alert alert-warning py-2 small"><i class="bi bi-info-circle"></i> {{ disclaimer }}</div>
+    <div class="alert alert-warning py-2 small"><i class="bi bi-info-circle"></i> {{ disclaimer|default:"本系统只做房颤风险筛查提示，不构成诊断；疑似必须由医生判读。" }}</div>
+    {% if data_error %}
+    <div class="alert alert-danger py-2 small"><i class="bi bi-exclamation-triangle"></i> 看板数据读取失败，下表可能为空或不全，请刷新重试（服务端日志已记录）。</div>
+    {% endif %}
 
     <div class="card-custom">
         <div class="table-responsive">

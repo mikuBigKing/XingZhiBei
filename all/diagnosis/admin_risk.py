@@ -5,7 +5,8 @@
 新增的 9 张表再塞进去会让该文件难读；Django 的 admin 自动发现只要求模块被导入，
 因此在 admin.py 里显式 import 本模块即可完成注册。
 
-合规口径：后台只用于运维审计与排障，不提供「确诊」类操作；波形与指标均只读。
+合规口径：后台只用于运维审计与排障，不提供「确诊」类操作；波形、指标、等级状态、
+复核任务均由引擎写入，后台一律只读，避免人工把风险轨迹改得不可追溯。
 """
 from django.contrib import admin
 
@@ -22,19 +23,27 @@ class EcgRecordAdmin(admin.ModelAdmin):
     search_fields = ('user__username', 'device_id')
     date_hierarchy = 'sampled_at'
     ordering = ('-sampled_at', '-id')
-    # 波形是压缩+加密后的二进制，后台不渲染原始内容，避免误拷贝出去
+    # 波形是压缩+加密后的二进制；质量/结论/概率/心率等均由算法写入，
+    # 后台只读才能保证「记录可审计」，避免人工改出假的筛查结论。
     readonly_fields = ('received_at', 'waveform', 'quality_flags', 'metrics',
-                       'algorithm_version', 'af_probability', 'confidence')
+                       'algorithm_version', 'af_probability', 'confidence',
+                       'status', 'conclusion', 'quality_score', 'heart_rate',
+                       'sampled_at', 'sample_rate', 'duration_s')
+
+    def has_add_permission(self, request):
+        # 记录只能来自设备上传/接口，后台不提供手工造记录入口
+        return False
 
 
 @admin.register(EcgBaseline)
 class EcgBaselineAdmin(admin.ModelAdmin):
-    list_display = ('id', 'user', 'version', 'is_current', 'mean_hr', 'rr_cv',
-                    'rmssd_ms', 'valid_until', 'created_at')
+    list_display = ('id', 'user', 'version', 'is_current', 'device_id', 'mean_hr',
+                    'rr_cv', 'rmssd_ms', 'valid_until', 'created_at')
     list_filter = ('is_current',)
     search_fields = ('user__username',)
     ordering = ('-version',)
-    readonly_fields = ('template', 'created_at')
+    readonly_fields = ('template', 'created_at', 'device_id', 'valid_until',
+                       'mean_hr', 'rr_cv', 'rmssd_ms', 'replaced_version')
 
 
 @admin.register(RiskProfile)
@@ -60,22 +69,52 @@ class RiskSnapshotAdmin(admin.ModelAdmin):
     def has_change_permission(self, request, obj=None):
         return False
 
+    def has_delete_permission(self, request, obj=None):
+        # 审计轨迹不允许后台删除
+        return False
+
 
 @admin.register(RiskLevelState)
 class RiskLevelStateAdmin(admin.ModelAdmin):
+    """当前等级状态：完全由 grade() 维护，后台只读（含迟滞字段）。"""
     list_display = ('user', 'level', 'set_at', 'source', 'pending_level',
-                    'confirm_streak', 'next_recheck_at')
+                    'confirm_streak', 'stable_since', 'next_recheck_at')
     list_filter = ('level', 'source')
     search_fields = ('user__username',)
+    readonly_fields = ('level', 'set_at', 'reason', 'source', 'residency_until',
+                       'next_recheck_at', 'pending_level', 'confirm_streak',
+                       'stable_since', 'updated_at')
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(RecheckTask)
 class RecheckTaskAdmin(admin.ModelAdmin):
+    """复核任务：由扫描/评估自动生成与推进，后台只读。"""
     list_display = ('id', 'user', 'level_at_creation', 'due_at', 'status',
                     'attempts', 'interval_minutes', 'completed_at')
     list_filter = ('status', 'level_at_creation')
     search_fields = ('user__username',)
     ordering = ('-due_at',)
+    readonly_fields = ('user', 'level_at_creation', 'due_at', 'status',
+                       'attempts', 'interval_minutes', 'channels', 'note',
+                       'completed_at', 'created_at')
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(RecheckEvent)
@@ -110,7 +149,8 @@ class RiskConfigAdmin(admin.ModelAdmin):
 @admin.register(DeviceToken)
 class DeviceTokenAdmin(admin.ModelAdmin):
     """设备令牌只存哈希：后台可见设备与吊销时间，不展示明文令牌。"""
-    list_display = ('user', 'device_id', 'created_at', 'last_used_at', 'revoked_at')
+    list_display = ('user', 'device_id', 'created_at', 'last_used_at',
+                    'expires_at', 'revoked_at')
     list_filter = ('revoked_at',)
     search_fields = ('user__username', 'device_id')
-    readonly_fields = ('token_hash', 'created_at')
+    readonly_fields = ('token_hash', 'created_at', 'expires_at')

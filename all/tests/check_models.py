@@ -3,7 +3,8 @@
 
 对 manifest.json 中每条登记校验：文件存在、体积一致、sha256 一致。
 必选资产（required=True）任一不通过即非零退出，可直接当部署卡口；
-可选资产不通过只告警。
+可选资产「缺失」只告警（允许裁掉可选权重），但「已声明却体积/哈希不符」
+说明文件被替换或损坏，一律非零退出。
 
 用法：
     python tests/check_models.py
@@ -43,9 +44,13 @@ def main():
             note = err
             if required:
                 failures += 1
-            else:
-                note += '（可选，告警）'
+            elif '缺失' in err:
+                note += '（可选，缺失告警）'
                 warnings += 1
+            else:
+                # 可选资产已声明却漂移/损坏：不能静默放过
+                note += '（可选但已损坏/漂移）'
+                failures += 1
         flag = '必选' if required else '可选'
         print('%-42s %-22s %10s  %s [%s]' % (
             name, role, item.get('size', 0), note, flag))
@@ -55,7 +60,7 @@ def main():
     failures += len(schema_errors)
     print()
     if failures:
-        print('失败：%d 个必选资产校验不通过' % failures)
+        print('失败：%d 个资产校验不通过（含缺失的必选 / 损坏的可选）' % failures)
         return 1
     if warnings:
         print('通过（%d 个可选资产告警）' % warnings)
