@@ -1,0 +1,71 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}慢病管理系统{% endblock %}</title>
+    <link href="{% static 'vendor/bootstrap.min.css' %}" rel="stylesheet">
+    <link href="{% static 'vendor/bootstrap-icons.css' %}" rel="stylesheet">
+    <style>
+        body { font-family: 'Microsoft YaHei', sans-serif; }
+        .navbar { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); }
+        .card-custom { background: #fff; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); padding: 20px; margin-bottom: 20px; }
+        .risk-low { border-left: 4px solid #28a745; }
+        .risk-medium { border-left: 4px solid #ffc107; }
+        .risk-high { border-left: 4px solid #dc3545; }
+    </style>
+    {% block extra_css %}{% endblock %}
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/">
+                <i class="bi bi-heart-pulse"></i> 慢病管理系统
+            </a>
+            <div class="navbar-nav ms-auto">
+                <a class="nav-link" href="{% url 'index' %}">首页</a>
+                {% if user.is_authenticated %}
+                {% if org_membership %}
+                <a class="nav-link" href="{% url 'org_dashboard' %}">机构工作台</a>
+                <a class="nav-link" href="{% url 'org_residents' %}">辖区居民</a>
+                <a class="nav-link" href="{% url 'org_stats' %}">统计报表</a>
+                {% else %}
+                <a class="nav-link" href="{% url 'af_detection' %}">房颤检测</a>
+                <a class="nav-link" href="{% url 'glucose_monitoring' %}">血糖监测</a>
+                <a class="nav-link" href="{% url 'my_records' %}">我的记录</a>
+                <a class="nav-link" href="{% url 'alerts' %}">预警中心
+                    {% if unread_alert_count %}<span class="badge bg-danger">{{ unread_alert_count }}</span>{% endif %}
+                </a>
+                {% endif %}
+                <span class="nav-link">{{ user.username }}</span>
+                <a class="nav-link" href="{% url 'logout' %}">退出</a>
+                {% else %}
+                <a class="nav-link" href="{% url 'login' %}">登录</a>
+                <a class="nav-link" href="{% url 'register' %}">注册</a>
+                {% endif %}
+            </div>
+        </div>
+    </nav>
+
+    {% if messages %}
+    <div class="container pt-3">
+        {% for message in messages %}
+        <div class="alert alert-{% if message.tags == 'error' or message.tags == 'danger' %}danger{% elif message.tags == 'warning' %}warning{% elif message.tags == 'success' %}success{% else %}info{% endif %} mb-2" role="alert">
+            <i class="bi bi-{% if message.tags == 'success' %}check-circle{% elif message.tags == 'error' or message.tags == 'danger' %}exclamation-triangle{% elif message.tags == 'warning' %}exclamation-circle{% else %}info-circle{% endif %}"></i>
+            {{ message }}
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
+
+    {% block content %}{% endblock %}
+
+    <footer class="text-center py-4 text-muted">
+        <small>慢病管理系统 - 房颤检测与血糖监测</small>
+    </footer>
+
+    <script src="{% static 'vendor/bootstrap.bundle.min.js' %}"></script>
+    {% block extra_js %}{% endblock %}
+</body>
+</html>

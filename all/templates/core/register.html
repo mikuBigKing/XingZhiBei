@@ -1,0 +1,51 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container py-5">
+    <div class="row justify-content-center">
+        <div class="col-md-5">
+            <div class="card-custom">
+                <h3 class="text-center mb-4">注册账号</h3>
+
+                {% if messages %}
+                    {% for message in messages %}
+                    <div class="alert alert-{{ message.tags }}">{{ message }}</div>
+                    {% endfor %}
+                {% endif %}
+
+                <form method="post">
+                    {% csrf_token %}
+                    <div class="mb-3">
+                        <label class="form-label">用户名</label>
+                        <input type="text" name="username" class="form-control"
+                               value="{{ username|default:'' }}" required autofocus>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">密码</label>
+                        <input type="password" name="password" class="form-control" required>
+                        <div class="form-text">
+                            至少 8 位，不能是常见密码或纯数字，也不要与用户名过于相似。
+                        </div>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">确认密码</label>
+                        <input type="password" name="password2" class="form-control" required>
+                    </div>
+                    <button type="submit" class="btn btn-primary w-100">注册并登录</button>
+                </form>
+
+                <div class="text-center mt-3">
+                    <small class="text-muted">
+                        已有账号？<a href="{% url 'login' %}">去登录</a>
+                    </small>
+                </div>
+                {% if show_demo_account %}
+                <div class="text-center mt-2">
+                    <small class="text-muted">本地演示账号：sn / 123456</small>
+                </div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

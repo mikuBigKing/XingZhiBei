@@ -1,0 +1,174 @@
+/* ==========================================================================
+   溯光守律 · 设计令牌 / Design Tokens
+   美学方向：光迹档案 Lumen Ledger
+   原则：单一品牌强调色 + 独立语义风险色；纸感中性面；不出现纯黑纯白
+   所有正文色与背景对比度 >= 4.5:1 (WCAG AA)，大文本 >= 3:1
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* --- 品牌：深松绿（单一 accent） --- */
+  --brand-950: #062E2A;
+  --brand-900: #0A3F3A;
+  --brand-700: #0B6B5E;
+  --brand-600: #107E6E;
+  --brand-500: #128575;
+  --brand-300: #8CCFBE;
+  --brand-200: #CDE7DF;
+  --brand-100: #E6F2ED;
+  --brand-050: #F1F8F5;
+
+  /* --- 中性：暖纸 / 墨 --- */
+  --paper: #F7F5F0;
+  --surface: #FFFDF9;
+  --surface-2: #F2F0EA;
+  --surface-3: #EAE8E0;
+  --ink: #17201F;
+  --ink-2: #3D4B47;
+  --ink-3: #5C6A65;
+  --ink-4: #7B8883;
+  --line: #DEDDD3;
+  --line-strong: #BCC3B9;
+  --line-soft: #EAE8E0;
+
+  /* --- 语义风险色：与后端 get_risk_level 枚举严格一致 --- */
+  --risk-high: #B3261E;
+  --risk-high-bg: #FCEBE8;
+  --risk-high-line: #E9B7B1;
+  --risk-medium: #8F4B0C;
+  --risk-medium-bg: #FCF0E1;
+  --risk-medium-line: #E8C79B;
+  --risk-low: #1F6B43;
+  --risk-low-bg: #E6F3EA;
+  --risk-low-line: #A9D6B9;
+  --risk-info: #1C5D8C;
+  --risk-info-bg: #E8F1F8;
+  --risk-info-line: #AFCFE6;
+
+  /* --- 光迹：仅用于品牌装饰与当前态，不承载语义 --- */
+  --lumen: #B8863B;
+  --lumen-soft: #F3E9D6;
+
+  /* --- 排版 --- */
+  --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, -apple-system, sans-serif;
+  --font-serif: "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "SimSun", serif;
+  --font-num: ui-monospace, "SF Mono", "JetBrains Mono", Consolas, monospace;
+
+  --fs-11: 0.6875rem;  /* 11 仅用于刻度与角标，不用于正文 */
+  --fs-12: 0.75rem;
+  --fs-13: 0.8125rem;
+  --fs-14: 0.875rem;   /* 正文最小字号（03 号规范） */
+  --fs-16: 1rem;
+  --fs-18: 1.125rem;
+  --fs-22: 1.375rem;
+  --fs-28: clamp(1.5rem, 1.3rem + 0.8vw, 1.75rem);
+  --fs-36: clamp(2rem, 1.6rem + 1.6vw, 2.25rem);
+  --fs-46: clamp(2.4rem, 1.8rem + 2.6vw, 2.875rem);
+
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+  --fw-bold: 700;
+  --lh-tight: 1.25;
+  --lh-snug: 1.45;
+  --lh-body: 1.7;
+  --tracking-tight: -0.02em;
+  --tracking-wide: 0.08em;
+
+  /* --- 间距：4px 基准，非均匀节奏 --- */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+  --sp-12: 48px;
+  --sp-16: 64px;
+  --sp-20: 80px;
+
+  /* --- 形状与深度：克制的档案感 --- */
+  --r-xs: 3px;
+  --r-sm: 5px;
+  --r-md: 8px;
+  --r-lg: 14px;
+  --r-pill: 999px;
+  --shadow-xs: 0 1px 2px rgb(23 32 31 / 0.04);
+  --shadow-sm: 0 2px 8px rgb(23 32 31 / 0.05);
+  --shadow-md: 0 8px 24px rgb(23 32 31 / 0.08);
+  --shadow-lg: 0 24px 60px rgb(23 32 31 / 0.16);
+
+  /* --- 动效：只动 transform / opacity / color --- */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --t-fast: 150ms var(--ease-out);
+  --t-base: 240ms var(--ease-out);
+  --t-slow: 420ms var(--ease-out);
+
+  /* --- 布局尺度 --- */
+  --sidebar-w: 248px;
+  --aside-w: 292px;
+  --topbar-h: 58px;
+  --content-max: 1440px;
+  --z-drawer: 60;
+  --z-modal: 70;
+  --z-toast: 90;
+}
+
+/* ==========================================================================
+   深色主题：仅替换语义面与文本，风险色保持可辨识
+   ========================================================================== */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --brand-950: #D6F0E8;
+  --brand-900: #AEE0D1;
+  --brand-700: #63C4AC;
+  --brand-600: #4FB69C;
+  --brand-500: #41A78E;
+  --brand-300: #2C6A5C;
+  --brand-200: #214E45;
+  --brand-100: #173A34;
+  --brand-050: #122B27;
+
+  --paper: #0E1513;
+  --surface: #151F1C;
+  --surface-2: #1B2723;
+  --surface-3: #22312C;
+  --ink: #EDF4F0;
+  --ink-2: #C4D2CB;
+  --ink-3: #9DB0A8;
+  --ink-4: #7E948B;
+  --line: #2B3A35;
+  --line-strong: #43584F;
+  --line-soft: #22312C;
+
+  --risk-high: #F29A90;
+  --risk-high-bg: #3A201D;
+  --risk-high-line: #6B3A34;
+  --risk-medium: #E8B273;
+  --risk-medium-bg: #3A2A18;
+  --risk-medium-line: #6A4A26;
+  --risk-low: #86D6A6;
+  --risk-low-bg: #163326;
+  --risk-low-line: #2C6045;
+  --risk-info: #92C4EA;
+  --risk-info-bg: #172B3A;
+  --risk-info-line: #2C5068;
+
+  --lumen: #DCB46E;
+  --lumen-soft: #33291A;
+
+  --shadow-xs: 0 1px 2px rgb(0 0 0 / 0.24);
+  --shadow-sm: 0 2px 8px rgb(0 0 0 / 0.3);
+  --shadow-md: 0 8px 24px rgb(0 0 0 / 0.38);
+  --shadow-lg: 0 24px 60px rgb(0 0 0 / 0.55);
+}
+
+/* 风险等级的语义映射：组件只引用 --risk-* 变量，禁止另造分级 */
+[data-risk="HIGH"]   { --risk-fg: var(--risk-high);   --risk-bg: var(--risk-high-bg);   --risk-line: var(--risk-high-line); }
+[data-risk="MEDIUM"] { --risk-fg: var(--risk-medium); --risk-bg: var(--risk-medium-bg); --risk-line: var(--risk-medium-line); }
+[data-risk="LOW"]    { --risk-fg: var(--risk-low);    --risk-bg: var(--risk-low-bg);    --risk-line: var(--risk-low-line); }
+[data-risk="INFO"]   { --risk-fg: var(--risk-info);   --risk-bg: var(--risk-info-bg);   --risk-line: var(--risk-info-line); }

@@ -1,0 +1,87 @@
+/* ==========================================================================
+   原型补丁样式 / Prototype patch styles
+   仅追加：可点击统计卡、5 分钟录入提醒、个人档案分区
+   ========================================================================== */
+
+/* 统计卡可点击（机构端「在管居民 / 本周预警 / 随访完成」都要能点开） */
+.stat--link {
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  border-radius: var(--r-sm);
+  transition: background var(--t-fast, .15s) ease;
+}
+.stat--link:hover { background: var(--brand-50, rgba(20, 60, 50, .05)); }
+.stat--link:focus-visible { outline: 2px solid var(--brand-600, #2f6b5a); outline-offset: -2px; }
+.stat__more { font-size: var(--fs-12); color: var(--brand-700); margin-top: 2px; }
+
+/* 5 分钟录入提醒条 */
+.reminder {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--brand-600, #2f6b5a);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  margin-bottom: var(--sp-4);
+}
+.reminder[data-state="due"] { border-left-color: var(--risk-medium, #B26A00); background: var(--risk-medium-bg, #FFF6E5); }
+.reminder[data-state="over"] { border-left-color: var(--risk-high, #B3261E); background: var(--risk-high-bg, #FCEBE8); }
+.reminder__icon { color: var(--brand-700); flex: none; }
+.reminder__title { font-weight: var(--fw-semibold, 600); }
+.reminder__text { font-size: var(--fs-13); color: var(--ink-2); }
+.reminder__clock { font-family: var(--font-num); font-variant-numeric: tabular-nums; font-size: var(--fs-18); }
+
+/* 个人档案分区 */
+.profile-section + .profile-section { margin-top: var(--sp-5); padding-top: var(--sp-4); border-top: 1px solid var(--line-soft); }
+.profile-section__title { font-size: var(--fs-12); letter-spacing: .12em; color: var(--ink-3); margin-bottom: var(--sp-3); }
+.profile-section .chart svg { max-height: 150px; }
+
+/* 30 分钟推断 */
+.forecast-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-4); }
+@media (max-width: 720px) { .forecast-grid { grid-template-columns: minmax(0, 1fr); } }
+
+/* 表格操作列：.table__actions 用在 td/th 上时必须是 table-cell，
+   否则该列退出表格布局、行线断开（原 components.css 把它设成了 flex） */
+.table th.table__actions,
+.table td.table__actions {
+  display: table-cell;
+  text-align: right;
+  white-space: nowrap;
+}
+.table td.table__actions > * { vertical-align: middle; }
+
+/* 后端连接状态：内联在顶栏，不再用 fixed 浮层遮挡内容 */
+.bridge-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font: 500 var(--fs-12)/1.3 var(--font-sans);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.bridge-chip:hover { border-color: var(--brand-600); color: var(--brand-700); }
+.bridge-chip:focus-visible { outline: 2px solid var(--brand-600); outline-offset: 2px; }
+.bridge-chip__dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); flex: none; }
+.bridge-chip[data-state="on"] .bridge-chip__dot { background: var(--risk-low); }
+.bridge-chip[data-state="off"] .bridge-chip__dot { background: var(--risk-medium); }
+@media (max-width: 1180px) {
+  .bridge-chip { padding: 4px 8px; }
+  .bridge-chip__label { display: none; }
+}
+
+/* 9 列宽表（机构端名单）：压缩内边距与字号，避免操作列被挤出可视区 */
+.table--compact th,
+.table--compact td { padding: 10px 8px; font-size: 12.5px; }
+.table--compact th { white-space: nowrap; }
+.table--compact .table__actions { width: 28px; }

@@ -1,0 +1,407 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block content %}
+<div class="container py-4">
+    <h2 class="mb-4"><i class="bi bi-droplet text-success"></i> 血糖监测</h2>
+
+    <div class="row">
+        <div class="col-md-8">
+            <div class="card-custom mb-4">
+                <h5>血糖录入</h5>
+                <div class="row">
+                    <div class="col-md-6">
+                        <input type="number" id="glucoseInput" class="form-control form-control-lg" placeholder="输入血糖值 (mg/dL)">
+                    </div>
+                    <div class="col-md-3">
+                        <button onclick="submitGlucose()" class="btn btn-success btn-lg w-100">提交</button>
+                    </div>
+                    <div class="col-md-3">
+                        <button onclick="clearAllData()" class="btn btn-outline-danger btn-lg w-100">清空</button>
+                    </div>
+                </div>
+                <p id="statusText" class="text-muted mt-2"></p>
+                <div id="timerAlert" class="alert alert-info mt-2" style="display:none;">
+                    <i class="bi bi-clock"></i> 距离下次输入还有 <span id="countdown">5:00</span> 分钟
+                </div>
+            </div>
+
+            <div class="row mb-4">
+                <div class="col-md-3">
+                    <div class="card-custom text-center">
+                        <h6>当前血糖</h6>
+                        <h3 id="currentGlucose">--</h3>
+                    </div>
+                </div>
+                <div class="col-md-3">
+                    <div class="card-custom text-center">
+                        <h6>预测最低</h6>
+                        <h3 id="predictedMin">--</h3>
+                    </div>
+                </div>
+                <div class="col-md-3">
+                    <div class="card-custom text-center">
+                        <h6>低血糖概率</h6>
+                        <h3 id="probability">--</h3>
+                    </div>
+                </div>
+                <div class="col-md-3">
+                    <div class="card-custom text-center">
+                        <h6>风险等级</h6>
+                        <h3 id="riskLevel">--</h3>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card-custom mb-4">
+                <h5>血糖趋势预测</h5>
+                <canvas id="glucoseChart" height="120"></canvas>
+                <p id="curveNote" class="text-muted small mt-2 mb-0" style="display:none;"></p>
+            </div>
+
+            <div id="suggestionCard" class="card-custom" style="display:none;">
+                <h5>智能建议</h5>
+                <p id="suggestionText" class="lead"></p>
+                <div id="adviceBody"></div>
+            </div>
+
+            <div id="explainCard" class="card-custom" style="display:none;">
+                <h5>本次判定的主要依据</h5>
+                <p id="explainMethod" class="text-muted small mb-2"></p>
+                <div id="explainBody"></div>
+            </div>
+        </div>
+
+        <div class="col-md-4">
+            <div class="card-custom">
+                <h5>血糖参考范围</h5>
+                <ul class="text-muted">
+                    <li>空腹: 70-100 mg/dL</li>
+                    <li>餐后: <180 mg/dL</li>
+                    <li>低血糖: &lt;70 mg/dL</li>
+                </ul>
+                <hr>
+                <h5>功能说明</h5>
+                <ol class="text-muted">
+                    <li>输入血糖值</li>
+                    <li>系统预测低血糖风险</li>
+                    <li>查看干预建议</li>
+                    <li>建议每5分钟录入一次</li>
+                    <li>每次录入自动生成一条血糖记录并保存在服务器</li>
+                </ol>
+                <hr>
+                <h5>最近血糖记录</h5>
+                {% if recent_records %}
+                <table class="table table-sm small mb-0">
+                    <thead>
+                        <tr><th>时间</th><th>血糖</th><th>风险</th></tr>
+                    </thead>
+                    <tbody>
+                        {% for r in recent_records %}
+                        <tr>
+                            <td>{{ r.record_date|date:"m-d H:i" }}</td>
+                            <td>{{ r.glucose|floatformat:0 }}</td>
+                            <td>
+                                {% if r.risk_level == 'HIGH' %}
+                                <span class="badge bg-danger">高</span>
+                                {% elif r.risk_level == 'MEDIUM' %}
+                                <span class="badge bg-warning">中</span>
+                                {% elif r.risk_level == 'PENDING' %}
+                                <span class="badge bg-secondary">待预测</span>
+                                {% else %}
+                                <span class="badge bg-success">低</span>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                <a href="{% url 'my_records' %}" class="btn btn-sm btn-outline-success mt-2 w-100">查看全部记录</a>
+                {% else %}
+                <p class="text-muted small mb-0">暂无记录，录入一次血糖即会自动保存。</p>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+
+<div id="warningModal" class="modal" tabindex="-1" style="display:none;">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header bg-danger text-white">
+                <h5 class="modal-title"><i class="bi bi-exclamation-triangle"></i> 低血糖警告</h5>
+                <button type="button" class="btn-close" onclick="closeWarningModal()"></button>
+            </div>
+            <div class="modal-body">
+                <p id="warningMessage"></p>
+                <div class="alert alert-warning">
+                    <strong>建议：</strong><span id="warningSuggestion"></span>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-danger" onclick="closeWarningModal()">我知道了</button>
+            </div>
+        </div>
+    </div>
+</div>
+<div id="modalBackdrop" onclick="closeWarningModal()" style="display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.5);z-index:1040;"></div>
+
+<script src="{% static 'vendor/chart.umd.js' %}"></script>
+<script>
+// ============================================================
+// 后端数据库是血糖序列的唯一数据源。
+// localStorage 不再保存业务数据（序列 / 预测结果 / 录入时间），
+// 避免刷新后前后端状态分叉、切换账号串数据、清空只清本地等问题。
+// ============================================================
+var glucoseData = [];
+var timeLabels = [];
+var chart = null;
+var countdownInterval = null;
+var INPUT_INTERVAL = 300; // 秒
+
+// 兼容旧版本遗留的本地缓存键，页面加载时统一清理一次
+var LEGACY_KEYS = ['glucoseData', 'timeLabels', 'predictionCurve', 'predictionLabels',
+    'currentGlucose', 'predictedMin', 'probability', 'riskLevel',
+    'suggestion', 'lastInputTime'];
+LEGACY_KEYS.forEach(function (k) { localStorage.removeItem(k); });
+
+function getCookie(name) {
+    var cookieValue = null;
+    if (document.cookie && document.cookie !== '') {
+        var cookies = document.cookie.split(';');
+        for (var i = 0; i < cookies.length; i++) {
+            var cookie = cookies[i].trim();
+            if (cookie.substring(0, name.length + 1) === (name + '=')) {
+                cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
+                break;
+            }
+        }
+    }
+    return cookieValue;
+}
+
+function initChart() {
+    var ctx = document.getElementById('glucoseChart').getContext('2d');
+    chart = new Chart(ctx, {
+        type: 'line',
+        data: {
+            labels: [],
+            datasets: [
+                { label: '血糖值', data: [], borderColor: '#198754', backgroundColor: 'rgba(25, 135, 84, 0.1)', tension: 0.3, fill: true },
+                { label: '30分钟预测', data: [], borderColor: '#dc3545', borderDash: [5, 5], tension: 0.3, fill: false }
+            ]
+        },
+        options: { scales: { y: { min: 40, max: 200, title: { display: true, text: 'mg/dL' } } } }
+    });
+}
+
+function drawChart(predCurve, predLabels) {
+    var actual = glucoseData.slice();
+    var labels = timeLabels.slice();
+    var predData = [];
+    if (predCurve && predCurve.length && actual.length) {
+        predData = new Array(actual.length).fill(null);
+        predData[actual.length - 1] = predCurve[0];
+        for (var i = 1; i < predCurve.length; i++) { predData.push(predCurve[i]); }
+        for (var j = 0; j < (predLabels || []).length; j++) { labels.push(predLabels[j]); }
+    }
+    chart.data.labels = labels;
+    chart.data.datasets[0].data = actual;
+    chart.data.datasets[1].data = predData;
+    chart.update();
+}
+
+function setCards(pred) {
+    document.getElementById('currentGlucose').textContent = pred.current;
+    document.getElementById('predictedMin').textContent = pred.predicted_min;
+    document.getElementById('probability').textContent = (pred.probability * 100).toFixed(1) + '%';
+    document.getElementById('riskLevel').textContent = pred.risk;
+    document.getElementById('suggestionText').textContent = pred.suggestion;
+    // 分维度干预建议（饮食/运动/作息/监测/就医）
+    var body = document.getElementById('adviceBody');
+    body.innerHTML = '';
+    if (pred.advice) {
+        var ul = document.createElement('ul');
+        ul.className = 'mb-0';
+        Object.keys(pred.advice).forEach(function (k) {
+            var li = document.createElement('li');
+            li.innerHTML = '<strong>' + k + '</strong>：' + pred.advice[k];
+            ul.appendChild(li);
+        });
+        body.appendChild(ul);
+    }
+    // 预测曲线口径标注（常驻，见设计规范 03）
+    var note = document.getElementById('curveNote');
+    if (pred.curve_note) { note.textContent = pred.curve_note; note.style.display = 'block'; }
+    document.getElementById('suggestionCard').style.display = 'block';
+    document.getElementById('suggestionCard').className = 'card-custom risk-' + String(pred.risk).toLowerCase();
+}
+
+function resetCards() {
+    ['currentGlucose', 'predictedMin', 'probability', 'riskLevel'].forEach(function (id) {
+        document.getElementById(id).textContent = '--';
+    });
+    document.getElementById('suggestionCard').style.display = 'none';
+}
+
+function closeWarningModal() {
+    document.getElementById('warningModal').style.display = 'none';
+    document.getElementById('modalBackdrop').style.display = 'none';
+}
+
+function showWarningModal(pred) {
+    var modal = document.getElementById('warningModal');
+    modal.style.display = 'block';
+    modal.style.position = 'fixed';
+    modal.style.top = '50%';
+    modal.style.left = '50%';
+    modal.style.transform = 'translate(-50%, -50%)';
+    modal.style.zIndex = '1050';
+    document.getElementById('warningMessage').textContent =
+        '检测到低血糖高风险！当前血糖: ' + pred.current +
+        ' mg/dL，预测未来最低: ' + pred.predicted_min + ' mg/dL';
+    document.getElementById('warningSuggestion').textContent = pred.suggestion;
+    document.getElementById('modalBackdrop').style.display = 'block';
+}
+
+// 倒计时基于后端返回的最后录入时间，刷新页面后仍然准确
+function startCountdown(seconds) {
+    if (countdownInterval) { clearInterval(countdownInterval); countdownInterval = null; }
+    var box = document.getElementById('timerAlert');
+    var left = Math.max(0, Math.floor(seconds));
+    if (left <= 0) { box.style.display = 'none'; return; }
+
+    box.style.display = 'block';
+    box.className = 'alert alert-info';
+    box.innerHTML = '<i class="bi bi-clock"></i> 距离下次输入还有 <span id="countdown"></span> 分钟';
+    function paint() {
+        var m = Math.floor(left / 60), s = left % 60;
+        var el = document.getElementById('countdown');
+        if (el) { el.textContent = m + ':' + (s < 10 ? '0' : '') + s; }
+    }
+    paint();
+    countdownInterval = setInterval(function () {
+        left--;
+        if (left <= 0) {
+            clearInterval(countdownInterval);
+            countdownInterval = null;
+            box.className = 'alert alert-success';
+            box.innerHTML = '<i class="bi bi-check-circle"></i> 可以输入新的血糖数据';
+            return;
+        }
+        paint();
+    }, 1000);
+}
+
+// 模型可解释性：展示本次风险判定的主要特征依据
+async function refreshExplain() {
+    var card = document.getElementById('explainCard');
+    try {
+        var e = await fetch('/api/glucose/explain/').then(function (r) { return r.json(); });
+        if (e.status !== 'success') { card.style.display = 'none'; return; }
+        document.getElementById('explainMethod').textContent =
+            e.method_note + '｜当前低血糖概率 ' + Math.round(e.base_probability * 100) + '%';
+        var rows = (e.top_features || []).map(function (f) {
+            var cls = f.contribution > 0 ? 'text-danger' : 'text-success';
+            var sign = f.contribution > 0 ? '+' : '';
+            return '<li class="d-flex justify-content-between border-bottom py-1">' +
+                   '<span>' + f.feature + ' <small class="text-muted">(' + f.value + ')</small></span>' +
+                   '<span class="' + cls + '">' + sign + f.contribution.toFixed(3) +
+                   ' · ' + f.direction + '</span></li>';
+        }).join('');
+        document.getElementById('explainBody').innerHTML =
+            '<ul class="list-unstyled mb-0">' + rows + '</ul>';
+        card.style.display = 'block';
+    } catch (err) {
+        card.style.display = 'none';
+    }
+}
+
+// 从后端重建整个页面状态；返回预测结果供提交后保存记录
+async function refreshFromBackend(showWarning) {
+    var status = document.getElementById('statusText');
+    try {
+        var h = await fetch('/api/glucose/history/').then(function (r) { return r.json(); });
+        glucoseData = h.glucose || [];
+        timeLabels = (h.time || []).map(function (t) { return new Date(t).toLocaleTimeString(); });
+
+        if (h.last_input_at) {
+            var elapsed = (Date.now() - new Date(h.last_input_at).getTime()) / 1000;
+            startCountdown(INPUT_INTERVAL - elapsed);
+        } else {
+            startCountdown(0);
+        }
+
+        var pred = await fetch('/api/glucose/predict/').then(function (r) { return r.json(); });
+        if (pred.status === 'success') {
+            setCards(pred);
+            drawChart(pred.prediction_curve, pred.prediction_labels);
+            if (showWarning && (pred.risk === 'HIGH' ||
+                (pred.prediction_curve || []).some(function (v) { return v < 70; }))) {
+                showWarningModal(pred);
+            }
+            status.textContent = '已同步 ' + glucoseData.length + ' 条数据，预测完成';
+        } else {
+            resetCards();
+            drawChart([], []);
+            status.textContent = pred.message || ('已录入 ' + (pred.count || 0) + '/6 条数据');
+        }
+        await refreshExplain();
+        return pred;
+    } catch (err) {
+        status.textContent = '无法同步后端数据，请确认已登录后刷新页面';
+        return null;
+    }
+}
+
+async function submitGlucose() {
+    var input = document.getElementById('glucoseInput');
+    var value = parseFloat(input.value);
+    var status = document.getElementById('statusText');
+    if (!isFinite(value)) { alert('请输入血糖值'); return; }
+
+    try {
+        var r = await fetch('/api/glucose/input/', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+            body: JSON.stringify({ glucose: value })
+        });
+        var d = await r.json();
+        if (d.status !== 'success') { status.textContent = d.error || '录入失败'; return; }
+        input.value = '';
+
+        // 后端 /api/glucose/input/ 已经同步写入 GlucoseRecord 并回填预测结果，
+        // 前端不再额外调用 /api/glucose/save/，避免漏写或产生重复记录。
+        await refreshFromBackend(true);
+        if (d.record_id) {
+            status.textContent = '已保存为血糖记录 #' + d.record_id + (
+                d.prediction
+                    ? '（风险 ' + d.prediction.risk + '）'
+                    : '（采样点不足 6 条，暂无法预测）'
+            );
+        }
+    } catch (err) {
+        status.textContent = '提交失败，请重试';
+    }
+}
+
+async function clearAllData() {
+    var status = document.getElementById('statusText');
+    try {
+        var r = await fetch('/api/glucose/clear/', {
+            method: 'POST',
+            headers: { 'X-CSRFToken': getCookie('csrftoken') }
+        });
+        var d = await r.json();
+        if (d.status !== 'success') { status.textContent = d.error || '清空失败'; return; }
+        await refreshFromBackend(false);
+        status.textContent = d.message || '已清空服务器端的全部输入数据';
+    } catch (err) {
+        status.textContent = '清空失败，请重试';
+    }
+}
+
+initChart();
+refreshFromBackend(false);
+</script>
+{% endblock %}

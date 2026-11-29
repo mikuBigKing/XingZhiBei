@@ -1,0 +1,100 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container py-5">
+    <div class="text-center mb-5">
+        <h1 class="display-4">慢病智能管理系统</h1>
+        <p class="lead text-muted">整合房颤检测与血糖监测的智能健康管理平台</p>
+    </div>
+
+    <div class="row g-4">
+        <div class="col-md-6">
+            <div class="card-custom text-center p-4">
+                <i class="bi bi-heart-pulse display-1 text-danger"></i>
+                <h3 class="mt-3">房颤检测</h3>
+                <p class="text-muted">基于深度学习模型，通过心电/PPG信号分析房颤风险</p>
+                {% if user.is_authenticated %}
+                <a href="{% url 'af_detection' %}" class="btn btn-danger">开始检测</a>
+                {% else %}
+                <a href="{% url 'login' %}" class="btn btn-danger">登录后使用</a>
+                {% endif %}
+            </div>
+        </div>
+        <div class="col-md-6">
+            <div class="card-custom text-center p-4">
+                <i class="bi bi-droplet display-1 text-success"></i>
+                <h3 class="mt-3">血糖监测</h3>
+                <p class="text-muted">XGBoost模型预测未来30分钟血糖趋势，智能预警低血糖</p>
+                {% if user.is_authenticated %}
+                <a href="{% url 'glucose_monitoring' %}" class="btn btn-success">开始监测</a>
+                {% else %}
+                <a href="{% url 'login' %}" class="btn btn-success">登录后使用</a>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+
+    {% if user.is_authenticated %}
+    <div class="mt-5">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+            <h3 class="mb-0">我的健康数据</h3>
+            <a href="{% url 'my_records' %}" class="btn btn-sm btn-outline-primary">查看全部记录</a>
+        </div>
+        <p class="text-muted small mb-3">以下数字实时统计自数据库记录表</p>
+        <div class="row g-4">
+            <div class="col-md-4">
+                <div class="card-custom text-center">
+                    <h6 class="text-muted">检测记录</h6>
+                    <h2 class="text-danger">{{ af_count|default:0 }}</h2>
+                    <small class="text-muted">条</small>
+                </div>
+            </div>
+            <div class="col-md-4">
+                <div class="card-custom text-center">
+                    <h6 class="text-muted">血糖记录</h6>
+                    <h2 class="text-success">{{ glucose_count|default:0 }}</h2>
+                    <small class="text-muted">条</small>
+                </div>
+            </div>
+            <div class="col-md-4">
+                <div class="card-custom text-center">
+                    <h6 class="text-muted">风险预警</h6>
+                    <h2 class="text-warning">{{ warning_count|default:0 }}</h2>
+                    <small class="text-muted">次</small>
+                </div>
+            </div>
+        </div>
+    </div>
+    {% endif %}
+
+    <div class="mt-5">
+        <h3 class="mb-4">系统功能</h3>
+        <div class="row g-4">
+            <div class="col-md-3">
+                <div class="card-custom">
+                    <h5><i class="bi bi-file-earmark-text"></i> 历史记录</h5>
+                    <p class="text-muted">保存每次检测结果，随时查看历史数据</p>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="card-custom">
+                    <h5><i class="bi bi-graph-down"></i> 趋势分析</h5>
+                    <p class="text-muted">可视化展示健康指标变化趋势</p>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="card-custom">
+                    <h5><i class="bi bi-exclamation-triangle"></i> 风险预警</h5>
+                    <p class="text-muted">智能评估风险等级，及时提醒健康风险</p>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="card-custom">
+                    <h5><i class="bi bi-chat-left-text"></i> 智能建议</h5>
+                    <p class="text-muted">基于AI分析结果，提供个性化健康建议</p>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

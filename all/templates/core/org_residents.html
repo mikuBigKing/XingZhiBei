@@ -1,0 +1,63 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container py-4">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+        <h2 class="mb-0"><i class="bi bi-people text-primary"></i> 辖区居民</h2>
+        <small class="text-muted">{{ org.name }}</small>
+    </div>
+
+    <div class="card-custom mb-3">
+        <form class="row g-2 align-items-end" method="get">
+            <div class="col-md-5">
+                <label class="form-label">搜索（用户名 / 姓名 / 邮箱）</label>
+                <input type="text" class="form-control" name="q" value="{{ keyword }}">
+            </div>
+            <div class="col-md-3">
+                <label class="form-label">风险筛选</label>
+                <select class="form-select" name="risk">
+                    <option value="">全部</option>
+                    <option value="HIGH" {% if risk_filter == 'HIGH' %}selected{% endif %}>HIGH</option>
+                    <option value="MEDIUM" {% if risk_filter == 'MEDIUM' %}selected{% endif %}>MEDIUM</option>
+                    <option value="LOW" {% if risk_filter == 'LOW' %}selected{% endif %}>LOW</option>
+                </select>
+            </div>
+            <div class="col-md-4">
+                <button type="submit" class="btn btn-primary">筛选</button>
+                <a class="btn btn-outline-secondary" href="{% url 'org_residents' %}">重置</a>
+            </div>
+        </form>
+    </div>
+
+    <div class="card-custom">
+        {% if rows %}
+        <div class="table-responsive">
+            <table class="table table-hover align-middle">
+                <thead>
+                    <tr><th>居民</th><th>当前血糖风险</th><th>未读预警</th><th>授权状态</th><th></th></tr>
+                </thead>
+                <tbody>
+                    {% for r in rows %}
+                    <tr>
+                        <td>{{ r.resident.username }}{% if r.resident.first_name %}（{{ r.resident.first_name }}）{% endif %}</td>
+                        <td>
+                            {% if r.risk %}
+                            <span class="badge {{ r.badge }}">{{ r.risk }}</span>
+                            {% else %}
+                            <span class="text-muted">暂无记录</span>
+                            {% endif %}
+                        </td>
+                        <td>{% if r.unread_alerts %}<span class="badge bg-danger">{{ r.unread_alerts }}</span>{% else %}0{% endif %}</td>
+                        <td><span class="badge bg-success">有效</span></td>
+                        <td><a class="btn btn-sm btn-outline-primary" href="{% url 'org_resident_detail' r.resident.id %}">档案</a></td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <p class="text-muted mb-0">没有符合条件的居民。居民授权后才会出现在此列表。</p>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,133 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container py-4">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+        <h2 class="mb-0"><i class="bi bi-bell text-danger"></i> 预警中心</h2>
+        <small class="text-muted">HIGH 级血糖风险与房颤阳性自动在此记录</small>
+    </div>
+
+    <div class="row g-3">
+        <div class="col-lg-8">
+            <div class="card-custom mb-4">
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <h5 class="mb-0">预警记录</h5>
+                    <div>
+                        <span class="text-muted me-3">未读 {{ unread }} 条</span>
+                        <button class="btn btn-sm btn-outline-primary" onclick="markAllRead()">全部标为已读</button>
+                    </div>
+                </div>
+                {% if alerts %}
+                <div id="alertList">
+                    {% for a in alerts %}
+                    <div class="border rounded p-3 mb-2 {% if not a.is_read %}border-danger{% endif %}">
+                        <div class="d-flex justify-content-between">
+                            <strong>
+                                {% if a.category == 'glucose' %}
+                                <i class="bi bi-droplet text-danger"></i> 血糖
+                                {% else %}
+                                <i class="bi bi-heart-pulse text-danger"></i> 房颤
+                                {% endif %}
+                                {{ a.title }}
+                                {% if not a.is_read %}<span class="badge bg-danger">未读</span>{% endif %}
+                            </strong>
+                            <small class="text-muted">{{ a.created_at|date:"Y-m-d H:i" }}</small>
+                        </div>
+                        <p class="mb-1 mt-2">{{ a.message }}</p>
+                        <small class="text-muted">
+                            邮件触达：
+                            {% if a.email_sent %}<span class="text-success">已发送</span>
+                            {% elif a.email_note == 'disabled' %}未启用（可在右侧设置开启）
+                            {% elif a.email_note == 'dnd' %}免打扰时段内跳过
+                            {% elif a.email_note == 'failed' %}发送失败
+                            {% else %}未发送{% endif %}
+                        </small>
+                        {% if not a.is_read %}
+                        <div class="mt-1">
+                            <button class="btn btn-sm btn-link p-0" onclick="markRead({{ a.id }})">标为已读</button>
+                        </div>
+                        {% endif %}
+                    </div>
+                    {% endfor %}
+                </div>
+                {% else %}
+                <p class="text-muted mb-0">暂无预警记录。系统检测到高风险时会自动在此生成预警。</p>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="col-lg-4">
+            <div class="card-custom">
+                <h5>预警触达设置</h5>
+                <div class="form-check form-switch mb-3">
+                    <input class="form-check-input" type="checkbox" id="emailEnabled"
+                           {% if alert_settings.email_enabled %}checked{% endif %}>
+                    <label class="form-check-label" for="emailEnabled">邮件推送（HIGH 级预警）</label>
+                </div>
+                <p class="text-muted small">邮件地址使用账号注册邮箱；未配置 SMTP 时邮件打印在服务日志（开发模式）。</p>
+                <div class="mb-2">
+                    <label class="form-label">免打扰开始（HH:MM，留空不启用）</label>
+                    <input type="time" class="form-control" id="dndStart"
+                           value="{{ alert_settings.dnd_start|time:'H:i' }}">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">免打扰结束</label>
+                    <input type="time" class="form-control" id="dndEnd"
+                           value="{{ alert_settings.dnd_end|time:'H:i' }}">
+                </div>
+                <button class="btn btn-primary w-100" onclick="saveSettings()">保存设置</button>
+                <p id="settingsMsg" class="text-success small mt-2 mb-0" style="display:none;">已保存</p>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+function getCookie(name) {
+    var v = document.cookie.match('(^|;)\\s*' + name + '\\s*=\\s*([^;]+)');
+    return v ? decodeURIComponent(v.pop()) : '';
+}
+function postJSON(url, payload) {
+    return fetch(url, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken')},
+        body: JSON.stringify(payload)
+    });
+}
+function reportFailure(resp) {
+    alert('操作失败（HTTP ' + resp.status + '），请稍后重试');
+}
+function markRead(id) {
+    postJSON('/api/alerts/read/', {alert_id: id})
+        .then(function (r) {
+            if (r.ok) { location.reload(); } else { reportFailure(r); }
+        })
+        .catch(function (err) { alert('操作失败：' + err); });
+}
+function markAllRead() {
+    postJSON('/api/alerts/read/', {})
+        .then(function (r) {
+            if (r.ok) { location.reload(); } else { reportFailure(r); }
+        })
+        .catch(function (err) { alert('操作失败：' + err); });
+}
+function saveSettings() {
+    var body = {
+        email_enabled: document.getElementById('emailEnabled').checked,
+        dnd_start: document.getElementById('dndStart').value,
+        dnd_end: document.getElementById('dndEnd').value
+    };
+    postJSON('/api/alerts/settings/', body)
+        .then(function (r) {
+            if (r.ok) {
+                var m = document.getElementById('settingsMsg');
+                m.style.display = 'block';
+                setTimeout(function () { m.style.display = 'none'; }, 2000);
+            } else {
+                alert('保存失败（HTTP ' + r.status + '），请检查时间格式');
+            }
+        })
+        .catch(function (err) { alert('保存失败：' + err); });
+}
+</script>
+{% endblock %}

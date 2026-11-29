@@ -1,0 +1,210 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container py-4">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+        <h2 class="mb-0"><i class="bi bi-clipboard-data"></i> 我的记录</h2>
+        <small class="text-muted">数据实时读取自数据库表 DiagnosisRecord / GlucoseRecord / GlucoseSample</small>
+    </div>
+
+    <div class="row g-3 mb-4">
+        <div class="col-6 col-md-3">
+            <div class="card-custom text-center">
+                <h6 class="text-muted">房颤检测记录</h6>
+                <h3 class="text-danger mb-0">{{ af_total }}</h3>
+                <small class="text-muted">条</small>
+            </div>
+        </div>
+        <div class="col-6 col-md-3">
+            <div class="card-custom text-center">
+                <h6 class="text-muted">血糖记录</h6>
+                <h3 class="text-success mb-0">{{ glucose_total }}</h3>
+                <small class="text-muted">条</small>
+            </div>
+        </div>
+        <div class="col-6 col-md-3">
+            <div class="card-custom text-center">
+                <h6 class="text-muted">输入采样点</h6>
+                <h3 class="text-primary mb-0">{{ sample_total }}</h3>
+                <small class="text-muted">个</small>
+            </div>
+        </div>
+        <div class="col-6 col-md-3">
+            <div class="card-custom text-center">
+                <h6 class="text-muted">风险预警</h6>
+                <h3 class="text-warning mb-0">{{ warning_total }}</h3>
+                <small class="text-muted">次</small>
+            </div>
+        </div>
+    </div>
+
+    <div class="card-custom mb-4">
+        <h5><i class="bi bi-heart-pulse text-danger"></i> 房颤检测记录
+            <small class="text-muted">（最近 {{ af_records|length }} / 共 {{ af_total }} 条）</small>
+        </h5>
+        {% if af_records %}
+        <div class="table-responsive">
+            <table class="table table-sm align-middle">
+                <thead>
+                    <tr>
+                        <th>检测时间</th>
+                        <th>结果</th>
+                        <th>房颤概率</th>
+                        <th>置信度</th>
+                        <th>信号 / 来源</th>
+                        <th>建议</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for r in af_records %}
+                    <tr>
+                        <td>{{ r.diagnosis_date|date:"Y-m-d H:i" }}</td>
+                        <td>
+                            {% if r.ai_prediction == 'AF' %}
+                            <span class="badge bg-danger">房颤</span>
+                            {% elif r.ai_prediction == 'Normal' %}
+                            <span class="badge bg-success">正常</span>
+                            {% else %}
+                            <span class="badge bg-secondary">{{ r.ai_prediction|default:"未知" }}</span>
+                            {% endif %}
+                        </td>
+                        <td>{{ r.probability_percent }}%</td>
+                        <td>{{ r.confidence|default:"-" }}</td>
+                        <td><small class="text-muted">{{ r.ecg_signal|truncatechars:24 }}<br>{{ r.notes|default:"-" }}</small></td>
+                        <td><small class="text-muted">{{ r.recommendations|truncatechars:32|default:"-" }}</small></td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <p class="text-muted mb-0">暂无房颤检测记录。前往<a href="{% url 'af_detection' %}">房颤检测</a>完成一次检测后会自动保存。</p>
+        {% endif %}
+    </div>
+
+    <div class="card-custom mb-4">
+        <h5><i class="bi bi-droplet text-success"></i> 血糖记录
+            <small class="text-muted">（最近 {{ glucose_records|length }} / 共 {{ glucose_total }} 条）</small>
+        </h5>
+        {% if glucose_records %}
+        <div class="table-responsive">
+            <table class="table table-sm align-middle">
+                <thead>
+                    <tr>
+                        <th>记录时间</th>
+                        <th>血糖</th>
+                        <th>预测最低</th>
+                        <th>低血糖概率</th>
+                        <th>风险</th>
+                        <th>建议</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for r in glucose_records %}
+                    <tr>
+                        <td>{{ r.record_date|date:"Y-m-d H:i" }}</td>
+                        <td>{{ r.glucose|floatformat:1 }} mg/dL</td>
+                        <td>{% if r.has_prediction %}{{ r.predicted_min|floatformat:1 }}{% else %}-{% endif %}</td>
+                        <td>{% if r.has_prediction %}{{ r.probability_percent }}%{% else %}-{% endif %}</td>
+                        <td>
+                            {% if r.risk_level == 'HIGH' %}
+                            <span class="badge bg-danger">高</span>
+                            {% elif r.risk_level == 'MEDIUM' %}
+                            <span class="badge bg-warning">中</span>
+                            {% elif r.risk_level == 'PENDING' %}
+                            <span class="badge bg-secondary">待预测</span>
+                            {% elif r.risk_level == 'LOW' %}
+                            <span class="badge bg-success">低</span>
+                            {% else %}
+                            <span class="badge bg-light text-dark">{{ r.risk_level|default:"-" }}</span>
+                            {% endif %}
+                        </td>
+                        <td><small class="text-muted">{{ r.suggestion|truncatechars:32|default:"-" }}</small></td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <p class="text-muted mb-0">暂无血糖记录。前往<a href="{% url 'glucose_monitoring' %}">血糖监测</a>录入一次血糖后会自动保存。</p>
+        {% endif %}
+    </div>
+
+    <div class="card-custom mb-4">
+        <h5><i class="bi bi-graph-up-arrow text-primary"></i> 风险等级变化趋势
+            <small class="text-muted">（按时间正序，最近 {{ glucose_records|length }} 条血糖记录）</small>
+        </h5>
+        {% if glucose_records %}
+        <canvas id="riskTrendChart" height="90"></canvas>
+        <small class="text-muted d-block mt-2">0=待预测（PENDING），1=低，2=中，3=高。</small>
+        {% else %}
+        <p class="text-muted mb-0">暂无数据。录入血糖后此处展示风险等级随时间的变化。</p>
+        {% endif %}
+    </div>
+
+    <div class="card-custom">
+        <h5><i class="bi bi-graph-down text-primary"></i> 最近输入采样序列
+            <small class="text-muted">（GlucoseSample，共 {{ sample_total }} 个）</small>
+        </h5>
+        {% if recent_samples %}
+        <p class="mb-0">
+            {% for v in recent_samples %}
+            <span class="badge bg-light text-dark border me-1">{{ v|floatformat:0 }}</span>
+            {% endfor %}
+        </p>
+        <small class="text-muted d-block mt-2">采样点用于构造预测特征；血糖记录表保存的则是每次录入生成的档案记录，两者语义不同。</small>
+        {% else %}
+        <p class="text-muted mb-0">暂无采样点。清空输入序列不会删除已生成的历史记录。</p>
+        {% endif %}
+    </div>
+</div>
+
+{% if glucose_records %}
+{% load static %}
+<script src="{% static 'vendor/chart.umd.js' %}"></script>
+<script>
+(function () {
+    var riskMap = { 'PENDING': 0, 'LOW': 1, 'MEDIUM': 2, 'HIGH': 3 };
+    // glucose_records 按时间倒序传入，绘图时翻转为正序
+    var rows = [
+        {% for r in glucose_records reversed %}
+        { t: "{{ r.record_date|date:'Y-m-d H:i' }}", risk: "{{ r.risk_level }}", glucose: {{ r.glucose }} }{% if not forloop.last %},{% endif %}
+        {% endfor %}
+    ];
+    new Chart(document.getElementById('riskTrendChart'), {
+        type: 'line',
+        data: {
+            labels: rows.map(function (r) { return r.t; }),
+            datasets: [
+                {
+                    label: '风险等级',
+                    data: rows.map(function (r) { return riskMap[r.risk] != null ? riskMap[r.risk] : 0; }),
+                    borderColor: '#dc3545',
+                    backgroundColor: 'rgba(220,53,69,0.08)',
+                    stepped: true,
+                    yAxisID: 'y1',
+                    pointRadius: 4
+                },
+                {
+                    label: '血糖 (mg/dL)',
+                    data: rows.map(function (r) { return r.glucose; }),
+                    borderColor: '#28a745',
+                    backgroundColor: 'rgba(40,167,69,0.08)',
+                    tension: 0.3,
+                    yAxisID: 'y'
+                }
+            ]
+        },
+        options: {
+            scales: {
+                y: { position: 'left', title: { display: true, text: 'mg/dL' }, min: 40 },
+                y1: { position: 'right', min: 0, max: 3, ticks: { stepSize: 1, callback: function (v) {
+                    return ['待预测', '低', '中', '高'][v] || v;
+                } }, grid: { drawOnChartArea: false } }
+            }
+        }
+    });
+})();
+</script>
+{% endif %}
+{% endblock %}

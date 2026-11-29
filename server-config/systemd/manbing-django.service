@@ -1,0 +1,30 @@
+# 溯光守律 · Django 主系统（Ubuntu 26.04 / systemd）
+# 放置：/etc/systemd/system/manbing-django.service
+# 启用：sudo systemctl daemon-reload && sudo systemctl enable --now manbing-django
+#
+# 前置：
+#   /srv/manbing/venv              Python 3.13 venv
+#   /srv/manbing/releases/current  当前发布目录（符号链接）
+#   /srv/manbing/shared/.env       与 manbing-api 共用的同一份环境变量
+
+[Unit]
+Description=Manbing Django
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=manbing
+Group=manbing
+WorkingDirectory=/srv/manbing/releases/current/all
+EnvironmentFile=/srv/manbing/shared/.env
+ExecStart=/srv/manbing/venv/bin/gunicorn chronic_disease.wsgi:application \
+          --bind 127.0.0.1:8001 \
+          --workers 1 \
+          --timeout 60 \
+          --access-logfile - \
+          --error-logfile -
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,31 @@
+# 溯光守律 · 血糖预警 API（Ubuntu 26.04 / systemd）
+# 放置：/etc/systemd/system/manbing-api.service
+# 启用：sudo systemctl daemon-reload && sudo systemctl enable --now manbing-api
+#
+# 注意：必须与 manbing-django 使用同一个 EnvironmentFile。
+# health_core 在 FastAPI 进程内会执行 django.setup()，
+# 缺少 DJANGO_SECRET_KEY 或数据库配置会直接启动失败。
+
+[Unit]
+PartOf=postgresql.service
+Description=Manbing Glucose API
+After=network.target postgresql.service manbing-django.service
+# 防止进程反复起落（如 .env 缺失）时无限重启刷日志：60s 内超过 10 次即进入 failed
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=manbing
+Group=manbing
+WorkingDirectory=/srv/manbing/releases/current/yc/glucose_prediction_system/backend
+EnvironmentFile=/srv/manbing/shared/.env
+ExecStart=/srv/manbing/venv/bin/uvicorn main:app \
+          --host 127.0.0.1 \
+          --port 8000 \
+          --workers 1
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

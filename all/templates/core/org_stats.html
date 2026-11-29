@@ -1,0 +1,78 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block content %}
+<div class="container py-4">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+        <h2 class="mb-0"><i class="bi bi-bar-chart text-primary"></i> 统计报表</h2>
+        <small class="text-muted">{{ org.name }} · 仅统计已授权居民</small>
+    </div>
+
+    <div class="row g-3 mb-3">
+        <div class="col-lg-4">
+            <div class="card-custom">
+                <h5>居民风险分布</h5>
+                <canvas id="riskChart" height="220"></canvas>
+            </div>
+        </div>
+        <div class="col-lg-8">
+            <div class="card-custom">
+                <h5>近 14 天预警趋势</h5>
+                <canvas id="alertChart" height="110"></canvas>
+            </div>
+        </div>
+    </div>
+
+    <div class="card-custom">
+        <h5>近 6 个月随访量</h5>
+        <canvas id="visitChart" height="90"></canvas>
+    </div>
+</div>
+
+<script src="{% static 'vendor/chart.umd.js' %}"></script>
+<script>
+var riskDist = {{ risk_dist|safe }};
+new Chart(document.getElementById('riskChart'), {
+    type: 'doughnut',
+    data: {
+        labels: ['HIGH 高风险', 'MEDIUM 中风险', 'LOW 低风险', '暂无记录'],
+        datasets: [{
+            data: [riskDist.HIGH, riskDist.MEDIUM, riskDist.LOW, riskDist.NONE],
+            backgroundColor: ['#dc3545', '#ffc107', '#198754', '#adb5bd']
+        }]
+    },
+    options: { plugins: { legend: { position: 'bottom' } } }
+});
+
+var alertTrend = {{ alert_trend|safe }};
+new Chart(document.getElementById('alertChart'), {
+    type: 'line',
+    data: {
+        labels: alertTrend.labels,
+        datasets: [{
+            label: '预警数',
+            data: alertTrend.values,
+            borderColor: '#dc3545',
+            backgroundColor: 'rgba(220,53,69,0.15)',
+            fill: true,
+            tension: 0.3
+        }]
+    },
+    options: { scales: { y: { beginAtZero: true, ticks: { stepSize: 1 } } } }
+});
+
+var visitTrend = {{ visit_trend|safe }};
+new Chart(document.getElementById('visitChart'), {
+    type: 'bar',
+    data: {
+        labels: visitTrend.labels,
+        datasets: [{
+            label: '随访次数',
+            data: visitTrend.values,
+            backgroundColor: '#0d6efd'
+        }]
+    },
+    options: { scales: { y: { beginAtZero: true, ticks: { stepSize: 1 } } } }
+});
+</script>
+{% endblock %}

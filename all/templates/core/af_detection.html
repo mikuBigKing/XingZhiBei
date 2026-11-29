@@ -1,0 +1,255 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container py-4">
+    <h2 class="mb-4"><i class="bi bi-heart-pulse text-danger"></i> 房颤检测</h2>
+
+    <div class="row">
+        <div class="col-md-8">
+            <div class="card-custom mb-4">
+                <h5>上传信号文件</h5>
+                <form id="uploadForm" enctype="multipart/form-data">
+                    {% csrf_token %}
+                    <div class="mb-3">
+                        <input type="file" name="ecg_file" class="form-control" accept=".csv,.txt,.npy">
+                        <small class="text-muted">支持 CSV / TXT（数值列或 ppg_signal=[...]）、NPY（一维数值数组）</small>
+                    </div>
+                    <button type="submit" class="btn btn-danger">开始检测</button>
+                </form>
+            </div>
+
+            <div class="card-custom mb-4">
+                <h5>手动输入数据</h5>
+                <form id="manualForm">
+                    {% csrf_token %}
+                    <div class="mb-3">
+                        <textarea id="ecgSignalText" name="ecg_signal" class="form-control" rows="3"
+                                  placeholder="粘贴 PPG/心电信号（逗号、空格或换行分隔，至少 100 个 -10~10 之间的数值）"></textarea>
+                    </div>
+                    <button type="submit" class="btn btn-danger">开始检测</button>
+                </form>
+            </div>
+
+            <div id="errorArea" class="alert alert-warning" style="display:none;"></div>
+
+            <div id="resultArea" class="card-custom" style="display:none;">
+                <h5>检测结果</h5>
+                <div class="text-center">
+                    <div id="resultIcon" class="display-1"></div>
+                    <h3 id="resultTitle"></h3>
+                    <p id="resultDesc" class="text-muted"></p>
+                    <div class="progress mb-3" style="height: 25px;">
+                        <div id="probBar" class="progress-bar" role="progressbar"></div>
+                    </div>
+                    <p>房颤风险概率: <strong id="probValue"></strong></p>
+                </div>
+                <div id="saveNotice" class="alert alert-success mb-3"></div>
+                <div class="text-center mt-3">
+                    <a href="{% url 'my_records' %}" class="btn btn-primary me-2">查看我的记录</a>
+                    <button id="downloadBtn" class="btn btn-outline-secondary">下载报告</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-md-4">
+            <div class="card-custom">
+                <h5>使用说明</h5>
+                <ol class="text-muted">
+                    <li>上传信号文件或手动输入数据</li>
+                    <li>系统自动分析房颤风险</li>
+                    <li>查看结果和建议</li>
+                    <li>每次检测自动保存，可在「我的记录」查看</li>
+                </ol>
+                <hr>
+                <small class="text-muted">检测记录写入数据库表 DiagnosisRecord，包含概率、结论、置信度、信号摘要与建议。当前接入合成样本训练的演示权重时，结果只做流程演示，不输出概率，也不写入记录。系统输出仅供辅助参考，不能替代临床诊断。</small>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+var currentResult = null;
+var submitting = false;
+
+function submitButtons() {
+    return document.querySelectorAll('#uploadForm button[type=submit], #manualForm button[type=submit]');
+}
+
+function beginSubmit(form) {
+    submitting = true;
+    var btn = form.querySelector('button[type=submit]');
+    if (btn) {
+        if (!btn.dataset.label) { btn.dataset.label = btn.textContent; }
+        btn.textContent = '检测中…';
+    }
+    var all = submitButtons();
+    for (var i = 0; i < all.length; i++) { all[i].disabled = true; }
+}
+
+function endSubmit() {
+    submitting = false;
+    var all = submitButtons();
+    for (var i = 0; i < all.length; i++) {
+        all[i].disabled = false;
+        if (all[i].dataset.label) { all[i].textContent = all[i].dataset.label; }
+    }
+}
+
+function getCookie(name) {
+    var cookieValue = null;
+    if (document.cookie && document.cookie !== '') {
+        var cookies = document.cookie.split(';');
+        for (var i = 0; i < cookies.length; i++) {
+            var cookie = cookies[i].trim();
+            if (cookie.substring(0, name.length + 1) === (name + '=')) {
+                cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
+                break;
+            }
+        }
+    }
+    return cookieValue;
+}
+
+function showError(msg) {
+    var box = document.getElementById('errorArea');
+    box.textContent = msg;
+    box.style.display = 'block';
+    document.getElementById('resultArea').style.display = 'none';
+}
+
+function clearError() {
+    document.getElementById('errorArea').style.display = 'none';
+}
+
+function renderSaveNotice(data) {
+    var notice = document.getElementById('saveNotice');
+    if (data.saved && data.record_id) {
+        notice.className = 'alert alert-success mb-3';
+        notice.innerHTML = '<i class="bi bi-check-circle"></i> 本次检测已自动保存为记录 <strong>#' +
+            data.record_id + '</strong>（信号点 ' + (data.signal_length || 0) +
+            ' 个，置信度 ' + (data.confidence || '-') + '）';
+    } else {
+        notice.className = 'alert alert-warning mb-3';
+        notice.textContent = '本次检测未能写入记录表，请确认已登录。';
+    }
+}
+
+// 演示权重（合成样本训练）：后端返回 model_status='demo_synthetic'、af_probability=null，
+// 这是明确的降级状态而非服务故障，必须中性呈现，不能落到「检测失败」的红字分支。
+function showDemoResult(data) {
+    clearError();
+    currentResult = data;
+    document.getElementById('resultArea').style.display = 'block';
+    document.getElementById('resultIcon').innerHTML = '<i class="bi bi-info-circle text-warning"></i>';
+    document.getElementById('resultTitle').textContent = '演示模型结果（不构成诊断）';
+    document.getElementById('resultDesc').textContent = data.method_note ||
+        '当前房颤模型为合成样本训练的演示权重，不输出风险概率与置信度分级。';
+    var bar = document.getElementById('probBar');
+    bar.style.width = '0%';
+    bar.className = 'progress-bar bg-secondary';
+    document.getElementById('probValue').textContent = '不适用（演示模型不输出概率）';
+    var notice = document.getElementById('saveNotice');
+    notice.className = 'alert alert-warning mb-3';
+    notice.textContent = '演示模型不写入检测记录；接入真实数据重新训练后，概率、结论与自动保存会自动恢复。';
+    document.getElementById('resultArea').scrollIntoView({behavior: 'smooth'});
+}
+
+function handleResponse(data) {
+    if (data && data.model_status === 'demo_synthetic') {
+        showDemoResult(data);
+        return;
+    }
+    if (data.error || typeof data.af_probability !== 'number') {
+        showError('检测失败：' + (data.error || '返回结果无效'));
+        currentResult = null;
+        return;
+    }
+    clearError();
+    currentResult = data;
+
+    document.getElementById('resultArea').style.display = 'block';
+    var isAF = data.prediction === 'AF';
+    document.getElementById('resultIcon').innerHTML = isAF
+        ? '<i class="bi bi-exclamation-triangle text-danger"></i>'
+        : '<i class="bi bi-check-circle text-success"></i>';
+    document.getElementById('resultTitle').textContent = isAF ? '检测到房颤风险' : '心律正常';
+    document.getElementById('resultDesc').textContent = isAF ? '建议咨询医生' : '保持健康生活';
+    var prob = (data.af_probability * 100).toFixed(1);
+    document.getElementById('probBar').style.width = prob + '%';
+    document.getElementById('probBar').className = 'progress-bar ' + (isAF ? 'bg-danger' : 'bg-success');
+    document.getElementById('probValue').textContent = prob + '%';
+    renderSaveNotice(data);
+    document.getElementById('resultArea').scrollIntoView({behavior: 'smooth'});
+}
+
+document.getElementById('downloadBtn').addEventListener('click', function () {
+    if (!currentResult) {
+        alert('没有可下载的结果');
+        return;
+    }
+    var demo = currentResult.model_status === 'demo_synthetic';
+    var isAF = currentResult.prediction === 'AF';
+    var hasProb = typeof currentResult.af_probability === 'number';
+    var prob = hasProb ? (currentResult.af_probability * 100).toFixed(1) + '%'
+        : '不适用（演示模型不输出概率）';
+    var text = '溯光守律 - 房颤检测报告\n================\n'
+        + '检测时间: ' + new Date().toLocaleString() + '\n'
+        + '记录编号: #' + (currentResult.record_id || '未保存') + '\n'
+        + '检测结果: ' + (demo ? '演示模型（不输出结论）' : (isAF ? '房颤风险' : '正常')) + '\n'
+        + '风险概率: ' + prob + '\n'
+        + '置信度: ' + (currentResult.confidence || 'Medium') + '\n'
+        + '有效信号点: ' + (currentResult.signal_length || 0) + '\n'
+        + '模型状态: ' + (demo ? 'demo_synthetic（合成样本训练，仅演示）' : '可用') + '\n\n'
+        + '建议: ' + (demo ? '演示模型输出仅供流程演示，不能替代临床诊断'
+            : (isAF ? '建议就医检查' : '保持健康生活')) + '\n\n'
+        + '---\n本报告由AI模型生成，仅供参考，不能替代临床诊断\n';
+    var blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = '房颤检测报告_' + new Date().toISOString().slice(0, 10) + '.txt';
+    a.click();
+    URL.revokeObjectURL(a.href);
+});
+
+document.getElementById('uploadForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (submitting) { return; }
+    var fileInput = this.querySelector('input[type=file]');
+    if (!fileInput.files.length) { showError('请先选择文件'); return; }
+    showError('正在检测…');
+    var formData = new FormData(this);
+    beginSubmit(this);
+    fetch('/api/af/upload/', {
+        method: 'POST',
+        headers: { 'X-CSRFToken': getCookie('csrftoken') },
+        body: formData
+    })
+    .then(function (r) { return r.json(); })
+    .then(handleResponse)
+    .catch(function (err) { showError('检测失败: ' + err); })
+    .then(endSubmit);
+});
+
+document.getElementById('manualForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (submitting) { return; }
+    var raw = document.getElementById('ecgSignalText').value.trim();
+    if (!raw) { showError('请先粘贴信号数据'); return; }
+    var signal = raw.split(/[\s,;，；]+/).filter(function (x) { return x !== ''; });
+    showError('正在检测…');
+    beginSubmit(this);
+    fetch('/api/af/predict/', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'X-CSRFToken': getCookie('csrftoken')
+        },
+        body: JSON.stringify({ signal: signal })
+    })
+    .then(function (r) { return r.json(); })
+    .then(handleResponse)
+    .catch(function (err) { showError('检测失败: ' + err); })
+    .then(endSubmit);
+});
+</script>
+{% endblock %}

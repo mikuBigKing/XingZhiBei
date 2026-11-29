@@ -1,0 +1,109 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container py-4">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+        <h2 class="mb-0"><i class="bi bi-folder2-open text-primary"></i> 居民健康档案</h2>
+        <small class="text-muted">{{ resident.username }}{% if resident.first_name %}（{{ resident.first_name }}）{% endif %} · 授权自 {{ auth.granted_at|date:"Y-m-d" }}</small>
+    </div>
+
+    <ul class="nav nav-tabs mb-3" role="tablist">
+        <li class="nav-item"><button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tab-glucose">血糖记录</button></li>
+        <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-af">房颤记录</button></li>
+        <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-alerts">预警</button></li>
+        <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-visits">随访</button></li>
+    </ul>
+
+    <div class="tab-content">
+        <div class="tab-pane fade show active" id="tab-glucose">
+            <div class="card-custom">
+                {% if glucose_records %}
+                <div class="table-responsive">
+                    <table class="table table-sm">
+                        <thead><tr><th>时间</th><th>血糖 (mg/dL)</th><th>风险等级</th><th>30分钟预测</th><th>低血糖概率</th></tr></thead>
+                        <tbody>
+                            {% for g in glucose_records %}
+                            <tr>
+                                <td>{{ g.record_date|date:"Y-m-d H:i" }}</td>
+                                <td>{{ g.glucose }}</td>
+                                <td>{% if g.risk_level %}{% if g.risk_level == 'HIGH' %}<span class="badge bg-danger">{{ g.risk_level }}</span>{% elif g.risk_level == 'MEDIUM' %}<span class="badge bg-warning text-dark">{{ g.risk_level }}</span>{% elif g.risk_level == 'PENDING' or g.risk_level == 'UNKNOWN' %}<span class="badge bg-warning text-dark" title="模型预测失败，风险待判定">待判定（预测失败）</span>{% elif g.risk_level == 'LOW' %}<span class="badge bg-success">{{ g.risk_level }}</span>{% else %}<span class="badge bg-secondary">{{ g.risk_level }}</span>{% endif %}{% endif %}</td>
+                                <td>{% if g.predicted_min %}{{ g.predicted_min }}{% else %}-{% endif %}</td>
+                                <td>{% if g.probability_percent is not None %}{{ g.probability_percent }}%{% else %}-{% endif %}</td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                {% else %}
+                <p class="text-muted mb-0">暂无血糖记录。</p>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="tab-pane fade" id="tab-af">
+            <div class="card-custom">
+                {% if af_records %}
+                <div class="table-responsive">
+                    <table class="table table-sm">
+                        <thead><tr><th>时间</th><th>AI 预测</th><th>房颤概率</th><th>心率</th></tr></thead>
+                        <tbody>
+                            {% for a in af_records %}
+                            <tr>
+                                <td>{{ a.diagnosis_date|date:"Y-m-d H:i" }}</td>
+                                <td>{{ a.ai_prediction }}</td>
+                                <td>{% if a.probability_percent %}{{ a.probability_percent }}%{% endif %}</td>
+                                <td>{% if a.heart_rate %}{{ a.heart_rate }}{% else %}-{% endif %}</td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                {% else %}
+                <p class="text-muted mb-0">暂无房颤检测记录。</p>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="tab-pane fade" id="tab-alerts">
+            <div class="card-custom">
+                {% if alerts %}
+                {% for a in alerts %}
+                <div class="border rounded p-2 mb-2">
+                    <div class="d-flex justify-content-between">
+                        <strong>{{ a.title }}</strong>
+                        <small class="text-muted">{{ a.created_at|date:"Y-m-d H:i" }}</small>
+                    </div>
+                    <p class="mb-0 small">{{ a.message }}</p>
+                </div>
+                {% endfor %}
+                {% else %}
+                <p class="text-muted mb-0">暂无预警。</p>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="tab-pane fade" id="tab-visits">
+            <div class="card-custom">
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <h5 class="mb-0">随访记录</h5>
+                    <a class="btn btn-sm btn-primary" href="{% url 'org_visit_add' resident.id %}">新增随访</a>
+                </div>
+                {% if visits %}
+                {% for v in visits %}
+                <div class="border rounded p-3 mb-2">
+                    <div class="d-flex justify-content-between">
+                        <strong>{{ v.visit_date|date:"Y-m-d" }}</strong>
+                        <small class="text-muted">随访人：{% if v.staff %}{{ v.staff.username }}{% else %}-{% endif %}</small>
+                    </div>
+                    <p class="mb-1 mt-2">{{ v.content }}</p>
+                    {% if v.next_visit_date %}<small class="text-muted">下次随访：{{ v.next_visit_date|date:"Y-m-d" }}</small>{% endif %}
+                </div>
+                {% endfor %}
+                {% else %}
+                <p class="text-muted mb-0">暂无随访记录。</p>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

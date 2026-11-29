@@ -1,0 +1,29 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container py-4" style="max-width: 720px;">
+    <h2 class="mb-3"><i class="bi bi-journal-plus text-primary"></i> 新增随访</h2>
+    <p class="text-muted">居民：{{ resident.username }}{% if resident.first_name %}（{{ resident.first_name }}）{% endif %} · {{ org.name }}</p>
+
+    <div class="card-custom">
+        <form method="post">
+            {% csrf_token %}
+            <div class="mb-3">
+                <label class="form-label">随访日期</label>
+                <input type="date" class="form-control" name="visit_date" value="{{ today|date:'Y-m-d' }}">
+            </div>
+            <div class="mb-3">
+                <label class="form-label">随访内容 <span class="text-danger">*</span></label>
+                <textarea class="form-control" name="content" rows="5" maxlength="2000"
+                          placeholder="例：电话随访，近期血糖波动，已建议规律监测并调整晚餐结构。"></textarea>
+            </div>
+            <div class="mb-3">
+                <label class="form-label">下次随访日期（可留空）</label>
+                <input type="date" class="form-control" name="next_visit_date">
+            </div>
+            <button type="submit" class="btn btn-primary">保存</button>
+            <a class="btn btn-outline-secondary" href="{% url 'org_resident_detail' resident.id %}">返回档案</a>
+        </form>
+    </div>
+</div>
+{% endblock %}

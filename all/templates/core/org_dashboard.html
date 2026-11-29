@@ -1,0 +1,72 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container py-4">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+        <h2 class="mb-0"><i class="bi bi-hospital text-primary"></i> 机构工作台</h2>
+        <small class="text-muted">{{ org.name }} · {{ membership.get_role_display }}</small>
+    </div>
+
+    <div class="row g-3 mb-4">
+        <div class="col-md-3">
+            <div class="card-custom text-center">
+                <div class="display-6">{{ stats.resident_count }}</div>
+                <div class="text-muted">辖区授权居民</div>
+            </div>
+        </div>
+        <div class="col-md-3">
+            <div class="card-custom text-center">
+                <div class="display-6 text-danger">{{ stats.high_risk_count }}</div>
+                <div class="text-muted">当前高风险</div>
+            </div>
+        </div>
+        <div class="col-md-3">
+            <div class="card-custom text-center">
+                <div class="display-6">{{ stats.alert_unread }}<small class="fs-6 text-muted">/{{ stats.alert_total }}</small></div>
+                <div class="text-muted">未读 / 全部预警</div>
+            </div>
+        </div>
+        <div class="col-md-3">
+            <div class="card-custom text-center">
+                <div class="display-6">{{ stats.visit_total }}</div>
+                <div class="text-muted">随访记录</div>
+            </div>
+        </div>
+    </div>
+
+    <div class="card-custom">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+            <h5 class="mb-0">居民风险概览</h5>
+            <a class="btn btn-sm btn-outline-primary" href="{% url 'org_residents' %}">全部居民管理</a>
+        </div>
+        {% if risk_rows %}
+        <div class="table-responsive">
+            <table class="table table-hover align-middle">
+                <thead>
+                    <tr><th>居民</th><th>当前血糖风险</th><th>未读预警</th><th>授权时间</th><th></th></tr>
+                </thead>
+                <tbody>
+                    {% for r in risk_rows %}
+                    <tr>
+                        <td>{{ r.resident.username }}{% if r.resident.first_name %}（{{ r.resident.first_name }}）{% endif %}</td>
+                        <td>
+                            {% if r.risk %}
+                            <span class="badge {{ r.badge }}">{{ r.risk }}</span>
+                            {% else %}
+                            <span class="text-muted">暂无记录</span>
+                            {% endif %}
+                        </td>
+                        <td>{% if r.unread_alerts %}<span class="badge bg-danger">{{ r.unread_alerts }}</span>{% else %}0{% endif %}</td>
+                        <td><small class="text-muted">{{ r.auth.granted_at|date:"Y-m-d" }}</small></td>
+                        <td><a class="btn btn-sm btn-link" href="{% url 'org_resident_detail' r.resident.id %}">查看档案</a></td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <p class="text-muted mb-0">暂无居民授权。居民在个人端授权后，此处将展示其健康概览。</p>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}
