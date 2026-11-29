@@ -2,6 +2,7 @@ from django.urls import path
 from . import views
 from . import org_views
 from . import risk_views
+from . import glucose_forecast_views
 
 urlpatterns = [
     path('', views.index, name='index'),
@@ -15,6 +16,7 @@ urlpatterns = [
     path('logout/', views.logout_view, name='logout'),
     path('af/', views.af_detection, name='af_detection'),
     path('glucose/', views.glucose_monitoring, name='glucose_monitoring'),
+    path('glucose/forecast/', glucose_forecast_views.forecast_center, name='glucose_forecast'),
     path('records/', views.my_records, name='my_records'),
     path('alerts/', views.alerts_page, name='alerts'),
     path('risk/', risk_views.risk_center, name='risk_center'),

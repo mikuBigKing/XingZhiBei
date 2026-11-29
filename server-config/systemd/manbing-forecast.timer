@@ -1,0 +1,14 @@
+[Unit]
+Description=每 5 分钟触发一次血糖 3 小时预测批量计算
+Documentation=file:///srv/manbing/current/README.md
+
+[Timer]
+# 开机 3 分钟后起第一次（错开 recheck 的 2 分钟），之后每 5 分钟一次。
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=true
+Unit=manbing-forecast.service
+
+[Install]
+WantedBy=timers.target

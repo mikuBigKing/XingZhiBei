@@ -359,3 +359,73 @@ python tests/smoke_test.py
 - 容量：250Hz × 30s 压缩后约 15–20KB/条；1000 人每日 3 条约 45–60MB/天（年增 16–22GB），
   超过 12 个月只保留特征与结论。
 - 页面渲染级验证需先安装 torch（`all/core/views.py` 顶层 import），当前仅做模板编译与纯逻辑测试。
+
+## 12. 血糖 3 小时预测（v1.0，2026-11-29 新增）
+
+### 12.1 定位
+
+- 用最近 ≥2 小时的连续血糖（CGM 5 分钟网格），预测**未来 3 小时**每 5 分钟一点的血糖曲线、
+  预计最低值及出现时间、三档风险与建议文案；与 §11 的房颤 p30 并列，共用同一份 CGM 序列。
+- 独立模块、独立接口、独立表；§2–§10 的旧血糖接口（6 点窗口 17 维 XGB）与房颤接口语义**零改动**。
+- 只做趋势提示，不做诊断；所有响应带 `disclaimer`。
+
+### 12.2 处理链路
+
+```
+CGM 上传 ──▶ GlucoseSample(复用旧表, 分钟去重) ──▶ build_grid(5min, 段长≥2h)
+        ──▶ HabitProfile(个人画像, 不足 3 天用训练期群体先验)
+        ──▶ 29+6 维特征 ──▶ 6×HorizonModel(Ridge+HGBR) ──▶ 偏差校准 ──▶ 37 点曲线+区间带
+        ──▶ pred_min / risk_level / 文案 ──▶ 快照(节流 15min) + HIGH 告警(冷却 30min)
+```
+
+### 12.3 数据表（迁移 `0009_glucose_forecast`）
+
+| 表 | 关键字段 | 说明 |
+| --- | --- | --- |
+| `glucose_habit` | `baseline_bins`(96)、`meal_prob_bins`(96)、`meal_centers_min`、`response_scale`、`n_days`、`n_events`、`source` | 一人一条个人习惯画像 |
+| `glucose_forecast` | `anchor_at`、`current_value`、`curve`(JSON 37 点)、`pred_min`、`pred_min_eta_min`、`pred_max`、`risk_level`、`habit_source`、`bias`、`model_version` | 预测快照，`unique(user, anchor_at)` |
+
+### 12.4 模型资产
+
+`all/models/glucose_forecast/` 下 `model_meta.json` + `model_h{30,60,90,120,150,180}.joblib`，
+已全部登记进 `all/models/manifest.json`（`required=true`、`role=glucose_forecast_*`），
+由 `model_registry.checked_path()` 校验 sha256/体积后加载。
+**注意**：训练端 pickle 引用的包名是 `gfc.*`，已重新序列化为 `glucose_forecast.model.*`；
+替换资产时不能直接用训练端原始 joblib，必须同步 manifest 的 `sha256`/`size`/`version`/`changelog`。
+
+### 12.5 接口（经 nginx 的 `/api/` 前缀）
+
+| 方法与路径 | 认证 | 说明 |
+| --- | --- | --- |
+| `GET /api/glucose/forecast` | 会话 | 现算不落库 |
+| `POST /api/glucose/forecast/run` | 会话 + `X-Requested-With` | 现算并落快照，HIGH 生成 Alert |
+| `GET /api/glucose/forecast/history?hours=24` | 会话 | 快照历史 |
+| `GET /api/glucose/forecast/config` | 会话 | 参数 + 资产状态 + 习惯状态 |
+| `GET /api/glucose/habit` | 会话 | 习惯画像摘要 |
+| `POST /api/glucose/series` | 会话或 `X-Device-Token` | CGM 批量上传，`unit` 支持 mmol/L |
+
+页面：`/glucose/forecast/`（导航「血糖预测」），只做展示与按钮，预测逻辑全在 FastAPI 侧。
+
+### 12.6 定时任务与配置
+
+```bash
+cd /srv/manbing/current/all && /srv/manbing/venv/bin/python manage.py run_glucose_forecast --json
+sudo systemctl enable --now manbing-forecast.timer   # 开机 3 分钟后首次，此后每 5 分钟
+```
+
+可配项（`settings.py` 尾部，env 可覆盖）：`GLUCOSE_FORECAST_ENABLED=1`、`WARN_THR=70`、
+`REMIND_THR=80`、`CURVE_STEP_MIN=5`、`FEATURE_WINDOW_MIN=720`、`HABIT_MIN_DAYS=3`、
+`HABIT_WINDOW_DAYS=14`、`STALE_MIN=60`、`SNAPSHOT_GAP_MIN=15`、`ALERT_COOLDOWN_SEC=1800`。
+
+### 12.7 测试与已知限制
+
+```bash
+cd all
+python manage.py test tests -v 2          # 49 个用例（含新增 14 个）
+python tests/check_models.py              # 15 条资产 sha256/体积校验
+```
+
+- 训练数据为合成/公开数据，模型只对类似人群有效，上线后需真实 CGM 前瞻验证与阈值复核。
+- 区间带是训练集残差估计（80% 半带宽），不是临床置信区间。
+- 存储统一 mg/dL，mmol/L 仅在接口层换算。
+- 端到端演示（6 小时合成序列）：37 点曲线、单次推理约 36 ms；详见 `修改说明-血糖3小时预测适配.md`。

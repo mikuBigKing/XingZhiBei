@@ -254,3 +254,7 @@ from .risk_models import (  # noqa: E402,F401
     DeviceToken, EcgBaseline, EcgRecord, RecheckEvent, RecheckTask,
     RiskConfig, RiskLevelState, RiskProfile, RiskSnapshot,
 )
+
+# 血糖 3 小时预测的 2 张新表，独立成 glucose_forecast_models.py，
+# 由本模块导入后统一注册到 diagnosis app（迁移 0009 覆盖）。
+from .glucose_forecast_models import GlucoseForecast, GlucoseHabit  # noqa: E402,F401

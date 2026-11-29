@@ -586,3 +586,29 @@ sudo tail -f /var/log/nginx/error.log
 ## 许可证
 
 本项目仅供学习和参考，AI 模型生成结果仅供参考，不作为医疗诊断依据。
+
+---
+
+## 血糖 3 小时预测（`all/glucose_forecast/`）
+
+与旧血糖接口（`health_core.analyze_glucose`，6 点窗口 17 维 XGB，预测 30 分钟）**并存且互不影响**。
+
+| 模块 | 职责 |
+| --- | --- |
+| `all/glucose_forecast/series.py` | 采样点 → 5 分钟网格 → 连续段；进餐事件检测 |
+| `all/glucose_forecast/habit.py` | 96 桶个人习惯画像（昼夜基线 / 进餐概率 / 响应尺度） |
+| `all/glucose_forecast/features.py` | 29 维基础特征 + 6 维 horizon 特征 |
+| `all/glucose_forecast/model.py` | `GlobalModel` 与 6 个 `HorizonModel`；`load_from_registry()` 唯一加载入口 |
+| `all/glucose_forecast/pipeline.py` | 纯计算：`predict()` 返回曲线/最低值/风险/文案 |
+| `all/glucose_forecast_core.py` | 业务层：读库、习惯落库、偏差校准、快照、告警、批量扫描 |
+
+```bash
+# 手工跑一次批量预测（服务器 venv 内，cwd=all）
+python manage.py run_glucose_forecast --json
+python manage.py run_glucose_forecast --user demo --dry-run
+```
+
+- 权重在 `all/models/glucose_forecast/`，必须经 `model_registry` 校验后加载；
+  **不要**直接放训练端原始 joblib（pickle 包名 `gfc.*` 与本项目不符）。
+- 迁移：`python manage.py migrate`（`0009_glucose_forecast`）。
+- 页面：`/glucose/forecast/`；接口见根 README §12.5。

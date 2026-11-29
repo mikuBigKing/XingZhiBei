@@ -112,6 +112,104 @@
       "required": false,
       "version": 1,
       "trained_at": null
+    },
+    {
+      "file": "glucose_forecast/model_meta.json",
+      "sha256": "3200a6fea0f2ee485c8dd58800bac7bc5caf944b6be952ed1be7d3d623001e18",
+      "size": 22725,
+      "role": "glucose_forecast_meta",
+      "spec": "3 小时血糖预测模型元数据：horizons、每 horizon 的 alpha/w_hgb/val_mae/sigma、训练期个体习惯画像与偏移",
+      "trainer": "all/glucose_forecast/（移植自 血糖预测模型/gfc，训练脚本 scripts/train_all.py）",
+      "loaded_by": [
+        "all/glucose_forecast/model.py"
+      ],
+      "required": true,
+      "version": 1,
+      "trained_at": null
+    },
+    {
+      "file": "glucose_forecast/model_h30.joblib",
+      "sha256": "04e1e16919266adc111a2fd1aa5690bab9f5a17dc83fb0977a3ded81cbb54b53",
+      "size": 1479609,
+      "role": "glucose_forecast_horizon_30",
+      "spec": "未来 30 分钟相对习惯基线的血糖残差模型（Ridge+HGBR 集成，sklearn joblib）",
+      "trainer": "all/glucose_forecast/（移植自 血糖预测模型/gfc，训练脚本 scripts/train_all.py）",
+      "loaded_by": [
+        "all/glucose_forecast/model.py"
+      ],
+      "required": true,
+      "version": 1,
+      "trained_at": null
+    },
+    {
+      "file": "glucose_forecast/model_h60.joblib",
+      "sha256": "6174c9d624fcc6b7cd60549b1a4b15fc563fd23ec51a2d73e19fdaaa19c0c82f",
+      "size": 1479625,
+      "role": "glucose_forecast_horizon_60",
+      "spec": "未来 60 分钟相对习惯基线的血糖残差模型（Ridge+HGBR 集成，sklearn joblib）",
+      "trainer": "all/glucose_forecast/（移植自 血糖预测模型/gfc，训练脚本 scripts/train_all.py）",
+      "loaded_by": [
+        "all/glucose_forecast/model.py"
+      ],
+      "required": true,
+      "version": 1,
+      "trained_at": null
+    },
+    {
+      "file": "glucose_forecast/model_h90.joblib",
+      "sha256": "127a33aa93a7718038b2ecdaeebe9d5a0c130e61a0dec52d5a04348cb0624424",
+      "size": 1479641,
+      "role": "glucose_forecast_horizon_90",
+      "spec": "未来 90 分钟相对习惯基线的血糖残差模型（Ridge+HGBR 集成，sklearn joblib）",
+      "trainer": "all/glucose_forecast/（移植自 血糖预测模型/gfc，训练脚本 scripts/train_all.py）",
+      "loaded_by": [
+        "all/glucose_forecast/model.py"
+      ],
+      "required": true,
+      "version": 1,
+      "trained_at": null
+    },
+    {
+      "file": "glucose_forecast/model_h120.joblib",
+      "sha256": "dd8c522804b008bb7f9d608912f1fdb8ecaa97c4620b519e5aae5f63c2453c68",
+      "size": 1479756,
+      "role": "glucose_forecast_horizon_120",
+      "spec": "未来 120 分钟相对习惯基线的血糖残差模型（Ridge+HGBR 集成，sklearn joblib）",
+      "trainer": "all/glucose_forecast/（移植自 血糖预测模型/gfc，训练脚本 scripts/train_all.py）",
+      "loaded_by": [
+        "all/glucose_forecast/model.py"
+      ],
+      "required": true,
+      "version": 1,
+      "trained_at": null
+    },
+    {
+      "file": "glucose_forecast/model_h150.joblib",
+      "sha256": "c949bd9a1dcb5425afce29fbcbf9536667bd0d36c6b5dcb7d88c43b5b1ae3a7a",
+      "size": 1479804,
+      "role": "glucose_forecast_horizon_150",
+      "spec": "未来 150 分钟相对习惯基线的血糖残差模型（Ridge+HGBR 集成，sklearn joblib）",
+      "trainer": "all/glucose_forecast/（移植自 血糖预测模型/gfc，训练脚本 scripts/train_all.py）",
+      "loaded_by": [
+        "all/glucose_forecast/model.py"
+      ],
+      "required": true,
+      "version": 1,
+      "trained_at": null
+    },
+    {
+      "file": "glucose_forecast/model_h180.joblib",
+      "sha256": "b7c3c4dc62e28810ebf06d0904e5e4d0f077d0dbb5090f47c841d6690ede37c2",
+      "size": 1479836,
+      "role": "glucose_forecast_horizon_180",
+      "spec": "未来 180 分钟相对习惯基线的血糖残差模型（Ridge+HGBR 集成，sklearn joblib）",
+      "trainer": "all/glucose_forecast/（移植自 血糖预测模型/gfc，训练脚本 scripts/train_all.py）",
+      "loaded_by": [
+        "all/glucose_forecast/model.py"
+      ],
+      "required": true,
+      "version": 1,
+      "trained_at": null
     }
   ],
   "removed_duplicates": [
@@ -138,6 +236,15 @@
       "reason": "阶段1 房颤训练管线重训（synthetic-v1 合成数据，独立测试 AUC 1.0 仅证管线可用）；真实标注数据（PhysioNet/CinC 2017 需注册）待接入后升 v3",
       "backup": "all/models_backup_20261107/",
       "operator": "开发会话 2026-11-07"
+    },
+    {
+      "date": "2026-11-29",
+      "file": "glucose_forecast/model_meta.json, glucose_forecast/model_h{30,60,90,120,150,180}.joblib",
+      "from_version": null,
+      "to_version": 1,
+      "reason": "血糖 3 小时预测适配：把本地训练工程 artifacts/global 的 6 个 horizon 权重与元数据纳入 manifest 统一校验，防止静默加载不匹配权重",
+      "backup": "all/models_backup_20261129/",
+      "operator": "开发会话 2026-11-29"
     }
   ]
 }

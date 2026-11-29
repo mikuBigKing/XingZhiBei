@@ -470,6 +470,7 @@ def predict(user=Depends(require_user)):
 #   - 所有输出都是「筛查提示」，不返回诊断结论。
 # ============================================================
 import risk_core  # noqa: E402
+import glucose_forecast_core as gfc  # noqa: E402  （血糖 3 小时预测业务层）
 from ecg import signal as ecg_signal  # noqa: E402
 
 
@@ -831,6 +832,93 @@ def org_risk_board(request: Request):
     board.setdefault("disclaimer", DISCLAIMER)
     return {"status": "success", **board}
 
+
+
+# ============================================================
+# 血糖 3 小时预测接口（改造新增，独立于旧 17 维 /predict）
+#
+# 设计：
+#   - 业务逻辑全部在 all/glucose_forecast_core.py 与 all/glucose_forecast/，本文件只做 HTTP 薄封装；
+#   - 路径不带 /api 前缀：生产 nginx 的 /api/ location 用 proxy_pass http://glucose_api/
+#     会剥离前缀，因此外部实际路径是 /api/glucose/forecast；
+#   - GET /glucose/forecast 无副作用（现算不落库），POST /glucose/forecast/run 才落库并生成预警；
+#   - 输出永远是「模型估计值 + 趋势提示」，不含诊断结论。
+# ============================================================
+class GlucoseSeriesInput(BaseModel):
+    """CGM 批量上传：时间用 ISO 8601；value 单位由 unit 指定（默认 mg/dL）。"""
+
+    samples: list[dict]
+    unit: str = Field(default="mg/dL", max_length=12)
+    source: str = Field(default="cgm", max_length=16)
+    device_id: str = Field(default="", max_length=64)
+
+
+@app.get("/glucose/forecast")
+def glucose_forecast(request: Request):
+    """现算未来 3 小时曲线（不落库、不产生预警），供页面轮询与冷启动展示。"""
+    user = require_user(request)
+    _reset_db_connections()
+    return gfc.forecast(user, persist=False)
+
+
+@app.post("/glucose/forecast/run")
+def glucose_forecast_run(request: Request):
+    """现算并落库快照；HIGH 风险同时生成 Alert（冷却内不重复）。"""
+    user = require_user(request)
+    _reset_db_connections()
+    result = gfc.forecast(user, persist=True)
+    if result.get("status") != "success":
+        return JSONResponse(status_code=200, content=result)
+    return {"status": "success", **result}
+
+
+@app.get("/glucose/forecast/history")
+def glucose_forecast_history(request: Request, hours: int = 24):
+    user = require_user(request)
+    _reset_db_connections()
+    hours = max(1, min(hours, 24 * 30))
+    return {"status": "success", "hours": hours,
+            "points": gfc.history(user, hours=hours)}
+
+
+@app.get("/glucose/forecast/config")
+def glucose_forecast_config(request: Request):
+    """模型/资产状态与全部可配参数（管理员排障用，普通用户也能读）。"""
+    user = require_user(request)
+    _reset_db_connections()
+    cfg = dict(gfc.get_config())
+    cfg.pop("alert_cooldown_sec", None)
+    return {"status": "success", "config": cfg,
+            "model": gfc.model_status(), "habit": gfc.habit_summary(user)}
+
+
+@app.get("/glucose/habit")
+def glucose_habit(request: Request):
+    user = require_user(request)
+    _reset_db_connections()
+    return gfc.habit_summary(user)
+
+
+@app.post("/glucose/series")
+def glucose_series(data: GlucoseSeriesInput, request: Request):
+    """CGM 批量上传（5 分钟一条也算批量）；支持 X-Device-Token 免交互直传。"""
+    user = _device_or_session_user(request)
+    _reset_db_connections()
+    unit = (data.unit or "mg/dL").lower()
+    rows = []
+    for index, item in enumerate(data.samples or []):
+        if not isinstance(item, dict) or "value" not in item:
+            raise HTTPException(status_code=400, detail=f"第 {index} 行缺少 value")
+        try:
+            value = float(item["value"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"第 {index} 行 value 不是数字")
+        if unit in ("mmol/l", "mmoll", "mmol"):
+            value = value * 18.0
+        rows.append((item.get("t") or item.get("time"), value))
+    result = gfc.ingest_series(user, rows, source=data.source, device_id=data.device_id)
+    status_code = 200 if result.get("status") == "success" else 400
+    return JSONResponse(status_code=status_code, content=result)
 
 # ============================================================
 # 启动

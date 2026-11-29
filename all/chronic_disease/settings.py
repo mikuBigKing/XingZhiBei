@@ -202,3 +202,24 @@ CSRF_TRUSTED_ORIGINS = [
 # 生产环境留空走同源（nginx 把 /api/ 转发到 8000）；本地 Django 单独启动时
 # 可设 RISK_API_BASE=http://127.0.0.1:8000 直连推理服务。
 RISK_API_BASE = os.environ.get('RISK_API_BASE', '')
+
+# --- 血糖 3 小时预测（all/glucose_forecast_core.py）-------------------------
+# 全部参数都可运行期覆盖；默认值与训练工程 gfc/pipeline.DEFAULT_CONFIG 一致。
+GLUCOSE_FORECAST_ENABLED = os.environ.get('GLUCOSE_FORECAST_ENABLED', '1') != '0'
+GLUCOSE_FORECAST_WARN_THR = float(os.environ.get('GLUCOSE_FORECAST_WARN_THR', '70'))
+GLUCOSE_FORECAST_REMIND_THR = float(os.environ.get('GLUCOSE_FORECAST_REMIND_THR', '80'))
+GLUCOSE_FORECAST_CURVE_STEP_MIN = int(os.environ.get('GLUCOSE_FORECAST_CURVE_STEP_MIN', '5'))
+# 参与预测的历史窗口；CGM 场景默认 12 小时（手输场景可调小到 120 分钟）
+GLUCOSE_FORECAST_FEATURE_WINDOW_MIN = int(
+    os.environ.get('GLUCOSE_FORECAST_FEATURE_WINDOW_MIN', '720'))
+# 个人习惯画像：最少天数 / 拟合窗口天数
+GLUCOSE_FORECAST_HABIT_MIN_DAYS = int(os.environ.get('GLUCOSE_FORECAST_HABIT_MIN_DAYS', '3'))
+GLUCOSE_FORECAST_HABIT_WINDOW_DAYS = int(
+    os.environ.get('GLUCOSE_FORECAST_HABIT_WINDOW_DAYS', '14'))
+# 最新采样点超过该分钟数则判定数据过期、不预测
+GLUCOSE_FORECAST_STALE_MIN = int(os.environ.get('GLUCOSE_FORECAST_STALE_MIN', '60'))
+# 快照写入节流（同一用户两次落库的最小间隔，分钟）与预警冷却（秒）
+GLUCOSE_FORECAST_SNAPSHOT_GAP_MIN = int(
+    os.environ.get('GLUCOSE_FORECAST_SNAPSHOT_GAP_MIN', '15'))
+GLUCOSE_FORECAST_ALERT_COOLDOWN_SEC = int(
+    os.environ.get('GLUCOSE_FORECAST_ALERT_COOLDOWN_SEC', '1800'))

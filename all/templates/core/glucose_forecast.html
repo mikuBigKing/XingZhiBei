@@ -1,0 +1,206 @@
+{% extends 'base.html' %}
+{% load static %}
+{% block title %}血糖预测 · 3 小时趋势{% endblock %}
+
+{% block extra_css %}
+<style>
+    .metric-card { text-align: center; padding: 14px 8px; border-radius: 10px; background: #f8f9fa; }
+    .metric-card .label { color: #6c757d; font-size: .82rem; }
+    .metric-card .value { font-size: 1.5rem; font-weight: 600; }
+    .level-LOW { border-left: 5px solid #28a745; }
+    .level-MEDIUM { border-left: 5px solid #ffc107; }
+    .level-HIGH { border-left: 5px solid #dc3545; }
+    .band-note { color: #6c757d; font-size: .8rem; }
+    #chartWrap { position: relative; height: 340px; }
+    .empty-hint { color: #6c757d; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="container py-4">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+        <div>
+            <h4 class="mb-0"><i class="bi bi-graph-up-arrow"></i> 血糖预测（未来 3 小时）</h4>
+            <small class="text-muted">每 5 分钟锚点滚动推理，区间带为 80% 不确定范围</small>
+        </div>
+        <div>
+            <button class="btn btn-outline-primary btn-sm" id="refreshBtn">刷新预测</button>
+            <button class="btn btn-primary btn-sm" id="saveBtn">生成并保存快照</button>
+        </div>
+    </div>
+
+    <div id="alertBox"></div>
+
+    <div class="card card-custom" id="summaryCard" style="display:none;">
+        <div class="row g-3">
+            <div class="col-6 col-md-2"><div class="metric-card"><div class="label">当前血糖</div><div class="value" id="mCurrent">--</div><div class="label">mg/dL</div></div></div>
+            <div class="col-6 col-md-2"><div class="metric-card"><div class="label">预计最低</div><div class="value" id="mMin">--</div><div class="label" id="mMinEta">--</div></div></div>
+            <div class="col-6 col-md-2"><div class="metric-card"><div class="label">预计最高</div><div class="value" id="mMax">--</div><div class="label">mg/dL</div></div></div>
+            <div class="col-6 col-md-2"><div class="metric-card"><div class="label">趋势斜率</div><div class="value" id="mSlope">--</div><div class="label">mg/dL/min</div></div></div>
+            <div class="col-6 col-md-2"><div class="metric-card"><div class="label">风险等级</div><div class="value" id="mLevel">--</div><div class="label" id="mHabit">--</div></div></div>
+            <div class="col-6 col-md-2"><div class="metric-card"><div class="label">推理耗时</div><div class="value" id="mLatency">--</div><div class="label">ms</div></div></div>
+        </div>
+        <div class="mt-3" id="suggestionBox"></div>
+        <div class="band-note mt-2" id="anchorNote"></div>
+    </div>
+
+    <div class="card card-custom">
+        <div id="chartWrap"><canvas id="forecastChart"></canvas></div>
+        <div class="empty-hint text-center py-4" id="emptyHint" style="display:none;"></div>
+    </div>
+
+    <div class="card card-custom">
+        <h6 class="mb-3">最近 24 小时快照</h6>
+        <div class="table-responsive">
+            <table class="table table-sm align-middle">
+                <thead><tr><th>锚点</th><th>当前</th><th>预计最低</th><th>最低出现在</th><th>风险</th><th>习惯来源</th></tr></thead>
+                <tbody id="historyBody"><tr><td colspan="6" class="text-muted">暂无快照</td></tr></tbody>
+            </table>
+        </div>
+    </div>
+
+    <p class="text-muted small">{{ disclaimer }}</p>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="{% static 'vendor/chart.umd.js' %}"></script>
+<script>
+(function () {
+    var API = '/api/glucose/forecast';
+    var chart = null;
+    var levelText = { LOW: '低风险', MEDIUM: '中风险', HIGH: '高风险' };
+    var habitText = { population: '群体先验', user: '个人习惯', manual: '手工设定', unknown: '未知' };
+
+    function q(id) { return document.getElementById(id); }
+
+    function showAlert(kind, text) {
+        var box = q('alertBox');
+        if (!text) { box.innerHTML = ''; return; }
+        box.innerHTML = '<div class="alert alert-' + kind + ' py-2">' + text + '</div>';
+    }
+
+    function fmt(value, digits) {
+        if (value === null || value === undefined || isNaN(value)) { return '--'; }
+        return Number(value).toFixed(digits === undefined ? 1 : digits);
+    }
+
+    function render(data) {
+        q('summaryCard').style.display = '';
+        q('emptyHint').style.display = 'none';
+        q('mCurrent').textContent = fmt(data.current_value);
+        q('mMin').textContent = fmt(data.pred_min);
+        q('mMinEta').textContent = data.pred_min_eta_min === null ? '--' : ('约 ' + data.pred_min_eta_min + ' 分钟后');
+        q('mMax').textContent = fmt(data.pred_max);
+        q('mSlope').textContent = fmt(data.slope30_mgdl_per_min, 2);
+        q('mLevel').textContent = levelText[data.risk_level] || data.risk_level;
+        q('mHabit').textContent = habitText[data.habit_source] || data.habit_source || '--';
+        q('mLatency').textContent = fmt(data.latency_ms, 0);
+        var card = q('summaryCard');
+        card.className = 'card card-custom level-' + data.risk_level;
+        q('anchorNote').textContent = '预测锚点：' + (data.anchor_at || '').replace('T', ' ').slice(0, 19) +
+            '　数据滞后 ' + (data.data_age_min || 0) + ' 分钟　模型 ' + (data.model_version || '') +
+            '　快照节流 ' + ((data.config && data.config.snapshot_gap_min) || 15) + ' 分钟';
+        var tips = [];
+        if (data.warning) { tips.push('<div class="alert alert-danger py-2 mb-1"><b>当前低血糖：</b>' + data.warning + '</div>'); }
+        if (data.reminder) { tips.push('<div class="alert alert-warning py-2 mb-1"><b>预测提醒：</b>' + data.reminder + '</div>'); }
+        if (data.suggestion) { tips.push('<div class="alert alert-info py-2 mb-1"><b>建议：</b>' + data.suggestion + '</div>'); }
+        if (data.risk_reasons && data.risk_reasons.length) {
+            tips.push('<div class="text-muted small">判定依据：' + data.risk_reasons.join('；') + '</div>');
+        }
+        q('suggestionBox').innerHTML = tips.join('');
+        drawCurve(data);
+    }
+
+    function drawCurve(data) {
+        var curve = data.curve || [];
+        if (!curve.length) { return; }
+        var labels = curve.map(function (p) { return p[0] === 0 ? '现在' : (p[0] + '分'); });
+        var values = curve.map(function (p) { return p[1]; });
+        var lower = curve.map(function (p) { return Math.round((p[1] - p[2]) * 10) / 10; });
+        var upper = curve.map(function (p) { return Math.round((p[1] + p[2]) * 10) / 10; });
+        var datasets = [
+            { label: '下界', data: lower, borderWidth: 0, pointRadius: 0, backgroundColor: 'transparent', fill: false },
+            { label: '预测区间（80%）', data: upper, borderWidth: 0, pointRadius: 0, backgroundColor: 'rgba(13,110,253,0.15)', fill: '-1' },
+            { label: '预测血糖', data: values, borderColor: '#0d6efd', backgroundColor: '#0d6efd', borderWidth: 2, pointRadius: 0, fill: false, tension: 0.25 }
+        ];
+        var options = {
+            responsive: true, maintainAspectRatio: false, animation: false,
+            interaction: { mode: 'index', intersect: false },
+            plugins: { legend: { labels: { filter: function (item) { return item.text !== '下界'; } } } },
+            scales: {
+                x: { title: { display: true, text: '距现在的分钟数' }, ticks: { maxTicksLimit: 12 } },
+                y: { title: { display: true, text: 'mg/dL' }, suggestedMin: 50, suggestedMax: 260 }
+            }
+        };
+        if (chart) { chart.destroy(); }
+        chart = new Chart(q('forecastChart').getContext('2d'), { type: 'line', data: { labels: labels, datasets: datasets }, options: options });
+    }
+
+    function renderUnavailable(data) {
+        q('summaryCard').style.display = 'none';
+        if (chart) { chart.destroy(); chart = null; }
+        var hint = q('emptyHint');
+        hint.style.display = '';
+        hint.innerHTML = '<i class="bi bi-info-circle"></i> ' + (data.message || '暂时无法预测') +
+            '<div class="small mt-1">需要至少 2 小时连续血糖数据，且最近 60 分钟内仍有数据上传。</div>';
+    }
+
+    function loadForecast() {
+        showAlert('', '');
+        fetch(API, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                if (data.status === 'success') { render(data); } else { renderUnavailable(data); }
+            })
+            .catch(function (err) { showAlert('danger', '预测接口请求失败：' + err); });
+    }
+
+    function saveSnapshot() {
+        var btn = q('saveBtn');
+        btn.disabled = true;
+        showAlert('info', '正在计算并保存快照…');
+        fetch(API + '/run', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Accept': 'application/json', 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+            body: '{}'
+        }).then(function (r) { return r.json(); })
+            .then(function (data) {
+                btn.disabled = false;
+                if (data.status === 'success') {
+                    render(data);
+                    var snap = data.snapshot || {};
+                    showAlert('success', snap.created === false ? '快照已存在（节流窗口内未重复写入）。' : '快照已保存。');
+                    loadHistory();
+                } else {
+                    renderUnavailable(data);
+                    showAlert('warning', data.message || '暂时无法生成快照');
+                }
+            })
+            .catch(function (err) { btn.disabled = false; showAlert('danger', '保存失败：' + err); });
+    }
+
+    function loadHistory() {
+        fetch(API + '/history?hours=24', { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                var body = q('historyBody');
+                var rows = data.points || [];
+                if (!rows.length) { body.innerHTML = '<tr><td colspan="6" class="text-muted">暂无快照</td></tr>'; return; }
+                body.innerHTML = rows.slice(-20).reverse().map(function (p) {
+                    var eta = p.pred_min_eta_min === null ? '--' : (p.pred_min_eta_min + ' 分钟后');
+                    return '<tr><td>' + (p.anchor_at || '').replace('T', ' ').slice(0, 16) + '</td><td>' + fmt(p.current_value) +
+                        '</td><td>' + fmt(p.pred_min) + '</td><td>' + eta + '</td><td>' + (levelText[p.risk_level] || p.risk_level) +
+                        '</td><td>' + (habitText[p.habit_source] || p.habit_source || '--') + '</td></tr>';
+                }).join('');
+            })
+            .catch(function () { /* 历史失败不影响主流程 */ });
+    }
+
+    q('refreshBtn').addEventListener('click', loadForecast);
+    q('saveBtn').addEventListener('click', saveSnapshot);
+    loadForecast();
+    loadHistory();
+})();
+</script>
+{% endblock %}
