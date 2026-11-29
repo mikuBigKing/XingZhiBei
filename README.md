@@ -201,8 +201,8 @@ Windows 下 `npm run build` 需要 `lightningcss-win32-x64-msvc` 原生绑定；
 | ~~机构端~~ | 已上线 MVP（阶段4）：机构工作台 / 辖区居民 / 健康档案 / 随访 / 统计报表，按居民授权隔离；Django Admin 仅作运维审计 |
 | 生产部署 | 前端 `dist/` 与 Django 静态资源尚无统一反向代理；未用 gunicorn/whitenoise |
 | 数据 | SQLite 与演示数据不入库（已加 `.gitignore`）；权重已收敛到单一目录并做 SHA-256 校验，但尚无训练→评估→版本发布→回滚的完整流程，也无数据库备份/迁移脚本 |
-| 工程化 | 无单元测试框架与 CI 流水线；前端单包 1.35 MB 未做代码分割 |
-| 文档 | 计划书中的 30 分钟预测、SHAP、机构端等描述与代码口径不完全一致，见第 10 节 |
+| 工程化 | 已有 unittest 用例（all/tests/，35 个，运行方式见 11.9）；无 CI 流水线；前端单包 1.35 MB 未做代码分割 |
+| 文档 | 30 分钟房颤预警已按实现口径补齐（第 11 节）；SHAP、机构端描述与历史文档的差异见第 10 节 |
 
 ---
 
@@ -214,3 +214,139 @@ Windows 下 `npm run build` 需要 `lightningcss-win32-x64-msvc` 原生绑定；
 - `yc/1.py`：项目脚手架脚本。
 
 如需清理，请以本文件和 `tests/smoke_test.py` 的行为为准。
+---
+
+## 11. 30 分钟房颤风险预警（v1.0，2026-11-29 新增）
+
+### 11.1 定位与合规边界
+
+- 以 24h CGM 作为**代谢背景信号**，预测未来 30 分钟内「心电确认房颤」的概率 p30；用户用
+  手持单导联心电设备按节奏自检上传。
+- 系统只做**筛查提示**：全站文案为「疑似 / 建议复核 / 建议就医」，不出现「诊断 / 确诊」；
+  疑似记录必须由医生判读。所有风险接口都返回 `disclaimer` 字段，页面固定展示同一句话。
+
+### 11.2 处理链路
+
+```
+上传波形 ──▶ 校验(采样率/量纲/时长/导联) ──▶ 质量门控(电极脱落/平线/饱和/基线漂移)
+        ──▶ 50Hz 陷波 + 0.5–40Hz 带通 + 中值滤波 ──▶ R 峰 / RR / HRV
+        ──▶ 节律筛查(规则) ──▶ 个人基线比对(RR 变异 + 形态模板)
+        ──▶ p30(16 维 logistic) ──▶ 三级规则 + 迟滞 ──▶ 复核任务 / 告警
+```
+
+质量门控不通过（`status=rejected`）只留档、不进推理、不写风险等级，页面提示「请重测」。
+
+### 11.3 数据表（`all/diagnosis/risk_models.py`，迁移 `0008_risk_ecg_30min`）
+
+| 表 | 用途 |
+|---|---|
+| `EcgRecord` | 心电记录：波形（zlib + Fernet，`BinaryField`，存储层统一 250Hz）、质量分、结论、心率、算法版本 |
+| `EcgBaseline` | 个人基线：版本化不覆盖，保留最近 5 版，`valid_until` 90 天 |
+| `RiskProfile` | 临床信息：年龄、糖尿病病程、HbA1c、CHA2DS2-VA 相关病史、OSA、BMI |
+| `RiskSnapshot` | 每次 p30 评估结果（默认 15 分钟落一条，避免每 5 分钟写爆表） |
+| `RiskLevelState` | 当前等级（每用户唯一行）+ 迟滞状态（`residency_until` / `pending_level` / `confirm_streak`） |
+| `RecheckTask` | 复核任务：等级、间隔、到期时间、状态、通道、尝试次数 |
+| `RecheckEvent` | 复核闭环留痕：上传 / 完成 / 跳过 / 提醒 / 升级 / 降级 |
+| `RiskConfig` | 阈值与节奏的键值载体（默认值由数据迁移写入） |
+| `DeviceToken` | 设备令牌：只存 sha256，可吊销，用于设备免交互上传 |
+
+复用既有的 `Alert` / `AlertSettings`（免打扰）、`Organization` / `OrgMembership` /
+`ResidentAuthorization`（机构授权）、`VisitRecord` / `FeedbackRecord`。
+
+### 11.4 接口（FastAPI :8000，生产经 nginx `/api/` 转发）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/ecg/upload` | 上传波形 + 元数据，同步质量门控，返回记录号与结论；支持 `X-Device-Token` |
+| POST | `/api/ecg/{id}/analyze` | 重跑分析（仅本人） |
+| GET | `/api/ecg/{id}` / `/api/ecg/{id}/waveform` | 记录详情 / 解密波形 |
+| POST | `/api/ecg/{id}/baseline` | 把一个高质量且判正常的记录设为基线 |
+| POST | `/api/risk/assess` | 提交血糖批次（或读库内样本）→ p30 + 等级 |
+| GET | `/api/risk/current` / `/api/risk/history?hours=24` | 当前等级与 p30 曲线 |
+| GET/PUT | `/api/risk/config` | 读 / 改阈值与复核节奏（PUT 仅 staff） |
+| GET/PUT | `/api/risk/profile` | 读 / 改临床信息 |
+| GET | `/api/recheck/tasks` | 待复核任务 |
+| POST | `/api/recheck/{id}/done` | 标记完成并留痕 |
+| GET | `/api/org/risk-board` | 机构看板（必须经 `ResidentAuthorization` 过滤，姓名脱敏） |
+
+原有的 `/api/af/*`、血糖预测与联合风险接口保持兼容，新逻辑只走上述新路径。
+
+### 11.5 模型状态（务必先读）
+
+- p30 模型：`all/ecg/risk.py` + `all/models/risk30_logistic.json`，
+  `MODEL_VERSION=risk30-prior-logistic-2026.11-v1`，**`trained=false` / `status=prior_uncalibrated`**。
+  权重是临床先验注入（心电不规整、近期事件、血糖波动、TIR、CHA2DS2-VA 等 16 维），
+  **不是真实配对标签训练出来的**，概率只能用于分层与提醒，不能对外宣称准确率。
+  接入真实数据后按「训练 → AUROC/AUPRC/校准/每用户每天误报 → manifest 登记 → 灰度」替换。
+- 心电筛查同样不是 DNN 推理：`all/ecg/signal.py` 的 `rhythm_screen` 是 RR 不规整规则
+  （`method=rr-irregularity-v1`）。旧的 `SimpleDNNModel` 三 seed 集成权重仍是 `synthetic-v1`
+  演示数据训练，新链路**不调用**它，避免把演示概率当成筛查依据。
+
+### 11.6 分级、迟滞与复核节奏
+
+| 级别 | 触发条件（阈值可配） | 动作 | 通道 |
+|---|---|---|---|
+| 高风险 | 心电疑似房颤；或红旗症状；或 p30 ≥ 0.30 且 CHA2DS2-VA ≥ 2 / 近 7 天疑似事件 | 立即上传 + 立即就医，不设间隔 | 站内强提醒 + 短信 + 机构端（可配家属），穿透免打扰 |
+| 中风险 | 0.10 ≤ p30 < 0.30；或弱证据；或 CHA2DS2-VA 1–2 且糖尿病病程长 / HbA1c 高 / 血糖波动大 | 每日 3 次，最小间隔 4h | 站内 + 邮件 |
+| 低风险 | p30 < 0.10 且无红旗、无近期事件、CHA2DS2-VA ≤ 1 | 默认每 7 天 1 次（可选 1/3/7/14/30 天） | 站内 + 邮件 |
+
+防抖（`all/ecg/grading.py`）：升级需连续 2 次独立评估同向（红旗或心电阳性可直接升）；
+降级需 24h 稳定且无新事件；同等级超过 14 天强制重评；每人每日告警上限 3 次。
+默认值集中在 `RiskConfig`，页面/接口改动即时生效。
+
+### 11.7 页面
+
+| 路径 | 内容 |
+|---|---|
+| `/risk/` | 风险中心：等级卡、p30 + 置信区间 + 证据等级、Top-3 归因、24h 曲线、上传波形、设为基线、待复核、临床信息、参数表单 |
+| `/risk/recheck/` | 复核任务与最近 50 条留痕 |
+| `/risk/board/` | 机构看板：仅授权居民、姓名脱敏、按等级排序 |
+
+导航入口已加在 `all/templates/base.html`（居民「风险中心」、机构「风险看板」）；
+图表用仓库内已有的 Chart.js，无新增前端依赖。
+
+### 11.8 运维与部署
+
+```bash
+# 1) 迁移（先备份数据库）
+python manage.py migrate
+# 2) 每 5 分钟扫描复核任务（新 release 生效后执行一次）
+sudo systemctl enable --now manbing-recheck.timer
+# 3) 手动触发一次，确认输出
+python manage.py scan_recheck --json
+```
+
+- systemd 单元在 `server-config/systemd/manbing-recheck.service` / `.timer`，
+  复用 `/srv/manbing/venv` 与 `/srv/manbing/shared/.env`；不引入 Celery / Redis。
+- **换权重红线**：必须同步更新 `all/models/manifest.json` 的 `sha256` / `size` / `version` / `changelog`，
+  否则 `model_registry.checked_path()` 拒绝加载。
+- **环境变量红线**：`shared/.env` 永远不要用本地版本覆盖——`DJANGO_FIELD_ENCRYPTION_KEY` 一变，
+  已加密的病历/随访/波形永久不可解。
+- 上线顺序：上传新 release → `migrate` → 切 `current` 软链 → 重启 `manbing-django` 与 `manbing-api`
+  → `systemctl enable --now manbing-recheck.timer` → `curl /api/health` 验证。
+
+### 11.9 测试
+
+```bash
+cd all
+# 需要 torch（旧房颤 DNN 依赖，all/core/views.py 顶层 import）；
+# 本机未安装时可用不加载 URLconf 的 settings 存根跑单元测试，存根不要入库
+python manage.py test tests -v 2
+# 资产登记校验（sha256 / 体积 / 版本 / changelog）
+python tests/check_models.py
+# 不建库的冒烟：规则与风险模型可加载
+python tests/smoke_test.py
+```
+
+覆盖：波形解析与质量门控、节律筛查、三级分级与迟滞、端到端上传→基线→告警→复核、
+机构看板授权隔离与姓名脱敏、配置读写。
+
+### 11.10 已知限制
+
+- p30 未训练、未校准（见 11.5）；真实标签到位前不应作为临床决策依据。
+- 心电为 RR 规则筛查，不做房颤形态学判读；疑似一律要求医生复核。
+- 短信与机构通知当前落 `Alert`（站内）+ 邮件（开发环境为 console backend），短信网关尚未接入。
+- 单机 SQLite；计划书要求 PostgreSQL 18 + 波形 `bytea`，迁移待做。
+- 容量：250Hz × 30s 压缩后约 15–20KB/条；1000 人每日 3 条约 45–60MB/天（年增 16–22GB），
+  超过 12 个月只保留特征与结论。
+- 页面渲染级验证需先安装 torch（`all/core/views.py` 顶层 import），当前仅做模板编译与纯逻辑测试。

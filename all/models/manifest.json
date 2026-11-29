@@ -84,6 +84,34 @@
       "required": false,
       "version": 1,
       "trained_at": null
+    },
+    {
+      "file": "risk30_logistic.json",
+      "sha256": "eaec06e5b7bfe13cba57428e20e7672d8d64da51a5bb6b5e1c48d21477b2d21e",
+      "size": 1645,
+      "role": "risk30_model",
+      "spec": "未来 30 分钟房颤概率 p30 的基线 Logistic（16 维特征，先验权重、未校准）；trained=false，仅作筛查排序",
+      "trainer": "待接入真实标签后由训练脚本产出同结构 JSON",
+      "loaded_by": [
+        "all/ecg/risk.py"
+      ],
+      "required": true,
+      "version": 1,
+      "trained_at": null
+    },
+    {
+      "file": "ecg_quality_rules.json",
+      "sha256": "4cbf0458ce91a9df12002576055e6cc65236945baa4538123a8d617de973bea8",
+      "size": 712,
+      "role": "ecg_rules",
+      "spec": "ECG 波形校验 / 质量门控 / 节律筛查 / 基线比对阈值（JSON 配置，非权重）",
+      "trainer": "人工维护",
+      "loaded_by": [
+        "all/ecg/signal.py"
+      ],
+      "required": false,
+      "version": 1,
+      "trained_at": null
     }
   ],
   "removed_duplicates": [
@@ -93,6 +121,15 @@
     }
   ],
   "changelog": [
+    {
+      "date": "2026-11-29",
+      "file": "risk30_logistic.json, ecg_quality_rules.json",
+      "from_version": null,
+      "to_version": 1,
+      "reason": "30 分钟房颤预警改造：新增 p30 先验模型与 ECG 阈值规则；两者均由 manifest 校验 sha256 后加载",
+      "backup": null,
+      "operator": "开发会话 2026-11-29"
+    },
     {
       "date": "2026-11-07",
       "file": "dnn_model_seed_{42,53,71}.pth",

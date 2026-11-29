@@ -197,3 +197,8 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 CSRF_TRUSTED_ORIGINS = [
     'https://8.137.207.209:8443',
 ]
+
+# 风险中心页面调用 FastAPI 的 /api 接口：
+# 生产环境留空走同源（nginx 把 /api/ 转发到 8000）；本地 Django 单独启动时
+# 可设 RISK_API_BASE=http://127.0.0.1:8000 直连推理服务。
+RISK_API_BASE = os.environ.get('RISK_API_BASE', '')

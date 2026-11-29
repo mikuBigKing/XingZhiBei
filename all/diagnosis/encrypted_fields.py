@@ -59,6 +59,27 @@ def decrypt_text(value):
         return value
 
 
+def encrypt_bytes(data):
+    """bytes -> 密文 bytes；未配置密钥时原样返回（部署前由压缩保证不膨胀）。"""
+    if not data:
+        return b''
+    f = _resolve_fernet()
+    return f.encrypt(bytes(data)) if f else bytes(data)
+
+
+def decrypt_bytes(data):
+    """密文 bytes -> 明文 bytes；非密文（未配置密钥的历史数据）原样返回。"""
+    if not data:
+        return b''
+    f = _resolve_fernet()
+    if not f:
+        return bytes(data)
+    try:
+        return f.decrypt(bytes(data))
+    except (InvalidToken, ValueError):
+        return bytes(data)
+
+
 class EncryptedTextField(models.TextField):
     """透明加密的 TextField：保存时加密、读取时解密，未配置密钥则等同 TextField。
 

@@ -86,6 +86,18 @@ ALLOWED_ORIGINS = [
     ).split(",") if o.strip()
 ]
 
+# Django 页面（8001 直连，或 nginx 8443 同源部署）也会直接调用本服务的 /api/*：
+# 把 Django 的 CSRF_TRUSTED_ORIGINS 并入白名单，否则 same_origin_write_guard
+# 会把页面发起的写请求判为「来源不在允许列表内」直接 403。
+try:
+    from django.conf import settings as _django_settings  # noqa: E402  （health_core 已完成 setup）
+    for _origin in (getattr(_django_settings, "CSRF_TRUSTED_ORIGINS", []) or []):
+        _origin = (_origin or "").strip()
+        if _origin and _origin not in ALLOWED_ORIGINS:
+            ALLOWED_ORIGINS.append(_origin)
+except Exception:  # 配置读取失败不能阻止服务启动，退化为仅环境变量白名单
+    logger.warning("合并 Django CSRF_TRUSTED_ORIGINS 到 CORS 白名单失败", exc_info=True)
+
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
@@ -408,6 +420,265 @@ def predict(user=Depends(require_user)):
     result["should_alarm"] = bool(first_enter_high or (risk == "HIGH" and cooldown_expired))
     result["alarm_cooldown"] = ALARM_COOLDOWN
     return result
+
+
+# ============================================================
+# 30 分钟房颤风险 / 单导联心电接口（改造新增，文档第 6 节接口清单）
+#
+# 设计：
+#   - 业务逻辑全部在 all/risk_core.py 与 all/ecg/，本文件只做 HTTP 薄封装；
+#   - 鉴权沿用上面的 Django 会话；设备直传可用 X-Device-Token（sha256 校验）；
+#   - 写接口受 same_origin_write_guard 约束，前端需带 X-Requested-With；
+#   - 所有输出都是「筛查提示」，不返回诊断结论。
+# ============================================================
+import risk_core  # noqa: E402
+from ecg import signal as ecg_signal  # noqa: E402
+
+
+def _device_or_session_user(request: Request):
+    token = request.headers.get("x-device-token")
+    if token:
+        user = risk_core.resolve_device_token(token)
+        if user is None:
+            raise HTTPException(status_code=401, detail="设备令牌无效或已吊销")
+        return user
+    return require_user(request)
+
+
+def _parse_sampled_at(raw):
+    if not raw:
+        return None
+    from datetime import datetime
+    from django.utils import timezone as dj_timezone
+    try:
+        value = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="sampled_at 必须是 ISO 8601 时间")
+    if dj_timezone.is_naive(value):
+        value = dj_timezone.make_aware(value)
+    return value
+
+
+class EcgUploadInput(BaseModel):
+    """统一波形契约：采样率 / 单位 / 时长 / 导联数 / 设备号 / 采集时间。"""
+
+    samples: list[float] | str
+    sample_rate: float = Field(gt=0, le=5000)
+    unit: str = Field(default="mV", max_length=8)
+    device_id: str = Field(default="", max_length=64)
+    sampled_at: str | None = None
+    duration_s: float | None = None
+    lead_count: int = Field(default=1, ge=1, le=12)
+    source: str = Field(default="manual", max_length=16)
+    notes: str = Field(default="", max_length=200)
+
+
+@app.post("/api/ecg/upload")
+def ecg_upload(data: EcgUploadInput, request: Request):
+    """上传单导联心电：同步质量门控 + 节律筛查 + 基线比对 + 等级更新。"""
+    user = _device_or_session_user(request)
+    _reset_db_connections()
+    try:
+        samples = ecg_signal.parse_samples(data.samples)
+    except ecg_signal.SignalValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    result = risk_core.ingest_ecg(
+        user, samples, data.sample_rate, unit=data.unit, device_id=data.device_id,
+        sampled_at=_parse_sampled_at(data.sampled_at), source=data.source,
+        duration_s=data.duration_s, lead_count=data.lead_count, notes=data.notes,
+    )
+    status_code = 200 if result.get("ok") else 422
+    return JSONResponse(status_code=status_code, content=result)
+
+
+@app.post("/api/ecg/{record_id}/analyze")
+def ecg_analyze(record_id: int, request: Request):
+    """对已入库波形重算（算法/阈值升级、或首次质量不合格后重试）。"""
+    user = require_user(request)
+    _reset_db_connections()
+    from diagnosis.models import EcgRecord
+    record = EcgRecord.objects.filter(pk=record_id, user=user).first()
+    if record is None:
+        raise HTTPException(status_code=404, detail="心电记录不存在")
+    result = risk_core.reanalyze_record(user, record)
+    return JSONResponse(status_code=200 if result.get("ok") else 422, content=result)
+
+
+@app.get("/api/ecg/{record_id}")
+def ecg_detail(record_id: int, request: Request):
+    user = require_user(request)
+    _reset_db_connections()
+    from diagnosis.models import EcgRecord
+    record = EcgRecord.objects.filter(pk=record_id, user=user).first()
+    if record is None:
+        raise HTTPException(status_code=404, detail="心电记录不存在")
+    return {"status": "success",
+            "record": risk_core.ecg_record_dict(record, include_metrics=True)}
+
+
+@app.get("/api/ecg/{record_id}/waveform")
+def ecg_waveform(record_id: int, request: Request):
+    """权限校验后解密返回波形（250 Hz / mV），供前端画图。"""
+    user = require_user(request)
+    _reset_db_connections()
+    from diagnosis.models import EcgRecord
+    record = EcgRecord.objects.filter(pk=record_id, user=user).first()
+    if record is None:
+        raise HTTPException(status_code=404, detail="心电记录不存在")
+    payload = risk_core.waveform_payload(record)
+    if not payload.get("samples"):
+        raise HTTPException(status_code=404, detail="该记录没有可用的波形数据")
+    return {"status": "success", **payload}
+
+
+@app.post("/api/ecg/{record_id}/baseline")
+def ecg_baseline(record_id: int, request: Request):
+    """把一条高质量且未见异常的心电设为个人基线（版本自增，可回滚）。"""
+    user = require_user(request)
+    _reset_db_connections()
+    from diagnosis.models import EcgRecord
+    record = EcgRecord.objects.filter(pk=record_id, user=user).first()
+    if record is None:
+        raise HTTPException(status_code=404, detail="心电记录不存在")
+    result = risk_core.set_baseline(user, record)
+    return JSONResponse(status_code=200 if result.get("ok") else 400, content=result)
+
+
+class RiskSample(BaseModel):
+    t: float | str | None = None
+    value: float
+
+
+class RiskAssessInput(BaseModel):
+    samples: list[RiskSample] | None = None
+    unit: str = Field(default="mmol/L", max_length=12)
+    hr_context: dict | None = None
+    red_flags: list[str] | None = None
+    weak_evidence: list[str] | None = None
+    ecg_conclusion: str | None = None
+    persist: bool = True
+
+
+@app.post("/api/risk/assess")
+def risk_assess(data: RiskAssessInput, request: Request):
+    """提交血糖批次，返回 p30 + 置信区间 + 证据等级 + Top-3 归因 + 当前等级。"""
+    user = require_user(request)
+    _reset_db_connections()
+    samples = None
+    if data.samples:
+        import time as _time
+        now_ts = _time.time()
+        samples = []
+        step = 300.0
+        for i, item in enumerate(data.samples):
+            value = float(item.value)
+            if data.unit.lower() in ("mg/dl", "mgdl"):
+                value = value / 18.0
+            ts = item.t if item.t is not None else now_ts - (len(data.samples) - 1 - i) * step
+            samples.append((ts, value))
+    result = risk_core.assess_risk(
+        user, samples=samples, hr_context=data.hr_context, persist=data.persist,
+        red_flags=data.red_flags, weak_evidence=data.weak_evidence,
+        ecg_conclusion=data.ecg_conclusion, source="api",
+    )
+    return {"status": "success", **result}
+
+
+@app.get("/api/risk/current")
+def risk_current(request: Request):
+    user = require_user(request)
+    _reset_db_connections()
+    return {"status": "success", "state": risk_core.current_state(user),
+            "disclaimer": "筛查提示，不构成诊断；疑似需由医生判读"}
+
+
+@app.get("/api/risk/history")
+def risk_history(request: Request, hours: int = 24):
+    user = require_user(request)
+    _reset_db_connections()
+    hours = max(1, min(hours, 24 * 30))
+    return {"status": "success", "hours": hours,
+            "points": risk_core.risk_history(user, hours=hours)}
+
+
+@app.get("/api/risk/config")
+def risk_config_get(request: Request):
+    require_user(request)
+    _reset_db_connections()
+    return {"status": "success", "config": risk_core.get_config(refresh=True)}
+
+
+@app.put("/api/risk/config")
+def risk_config_put(payload: dict, request: Request):
+    """修改风险配置：仅 staff；只接受预定义键，改动留痕（updated_by）。"""
+    user = require_user(request)
+    if not (user.is_staff or user.is_superuser):
+        raise HTTPException(status_code=403, detail="仅管理员可修改风险配置")
+    _reset_db_connections()
+    try:
+        result = risk_core.update_config(payload, user=user)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"status": "success", **result}
+
+
+@app.get("/api/risk/profile")
+def risk_profile_get(request: Request):
+    user = require_user(request)
+    _reset_db_connections()
+    return {"status": "success", "profile": risk_core.profile_dict(user)}
+
+
+@app.put("/api/risk/profile")
+def risk_profile_put(payload: dict, request: Request):
+    user = require_user(request)
+    _reset_db_connections()
+    allowed = {"age", "diabetes_years", "hba1c", "hypertension", "heart_failure",
+               "stroke", "vascular_disease", "osa", "bmi"}
+    values = {k: v for k, v in (payload or {}).items() if k in allowed}
+    risk_core.update_profile(user, **values)
+    return {"status": "success", "profile": risk_core.profile_dict(user)}
+
+
+@app.get("/api/recheck/tasks")
+def recheck_tasks(request: Request):
+    user = require_user(request)
+    _reset_db_connections()
+    from django.utils import timezone as dj_timezone
+    now = dj_timezone.now()
+    rows = []
+    for task in risk_core.pending_tasks(user):
+        rows.append({
+            "id": task.id, "level": task.level_at_creation,
+            "due_at": task.due_at.isoformat(), "attempts": task.attempts,
+            "channels": task.channels, "note": task.note,
+            "overdue": task.due_at <= now,
+        })
+    return {"status": "success", "tasks": rows}
+
+
+@app.post("/api/recheck/{task_id}/done")
+def recheck_done(task_id: int, request: Request, payload: dict | None = None):
+    user = require_user(request)
+    _reset_db_connections()
+    from diagnosis.models import RecheckTask
+    task = RecheckTask.objects.filter(pk=task_id, user=user).first()
+    if task is None:
+        raise HTTPException(status_code=404, detail="复核任务不存在")
+    note = (payload or {}).get("note", "") if isinstance(payload, dict) else ""
+    result = risk_core.complete_recheck(task, user=user, note=note)
+    return JSONResponse(status_code=200 if result.get("ok") else 400, content=result)
+
+
+@app.get("/api/org/risk-board")
+def org_risk_board(request: Request):
+    """机构端风险看板：只返回 ResidentAuthorization 授权范围内的居民。"""
+    user = require_user(request)
+    _reset_db_connections()
+    try:
+        return {"status": "success", **risk_core.org_risk_board(user)}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
 
 
 # ============================================================

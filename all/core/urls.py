@@ -1,6 +1,7 @@
 from django.urls import path
 from . import views
 from . import org_views
+from . import risk_views
 
 urlpatterns = [
     path('', views.index, name='index'),
@@ -16,6 +17,9 @@ urlpatterns = [
     path('glucose/', views.glucose_monitoring, name='glucose_monitoring'),
     path('records/', views.my_records, name='my_records'),
     path('alerts/', views.alerts_page, name='alerts'),
+    path('risk/', risk_views.risk_center, name='risk_center'),
+    path('risk/recheck/', risk_views.recheck_center, name='recheck_center'),
+    path('risk/board/', risk_views.risk_board, name='risk_board'),
     path('api/alerts/list/', views.api_alerts_list, name='api_alerts_list'),
     path('api/alerts/read/', views.api_alerts_read, name='api_alerts_read'),
     path('api/alerts/settings/', views.api_alerts_settings, name='api_alerts_settings'),

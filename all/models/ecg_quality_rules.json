@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "version": "2026.11-v1",
+  "sample_rate": {
+    "min": 100,
+    "max": 1000
+  },
+  "duration_s": {
+    "min": 10,
+    "max": 120
+  },
+  "amplitude_mV": {
+    "max": 5
+  },
+  "quality": {
+    "flatline_ratio_max": 0.55,
+    "saturation_ratio_max": 0.02,
+    "wander_mV_max": 2.5,
+    "noise_ratio_max": 2,
+    "score_min": 60,
+    "rpeak_hr_range": [
+      30,
+      220
+    ]
+  },
+  "af_screen": {
+    "rr_cv_min": 0.12,
+    "rmssd_ms_min": 90,
+    "irregular_beat_ratio_min": 0.15,
+    "suspected_threshold": 0.7,
+    "inconclusive_threshold": 0.4
+  },
+  "baseline": {
+    "morph_similarity_min": 0.8,
+    "rr_cv_tolerance": 0.35,
+    "max_age_days": 90,
+    "keep_versions": 5
+  }
+}

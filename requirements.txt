@@ -23,6 +23,11 @@ pandas>=2.0
 shap>=0.45
 cryptography>=42.0  # 静态敏感字段加密（阶段5，Fernet）
 
+# --- 心电信号处理（2026-11-29 起为 30 分钟房颤预警必选依赖）---
+# all/ecg/signal.py 用 scipy.signal 做 50Hz 陷波、0.5-40Hz 带通、中值滤波与
+# R 峰检测；未安装时自动退化为 numpy 频域实现（精度略降但不会崩溃）。
+scipy>=1.11
+
 # --- 可选：生产部署 ---
 # gunicorn>=22.0        # Linux 下替代 runserver
 # python-multipart>=0.0.9  # FastAPI 文件上传场景

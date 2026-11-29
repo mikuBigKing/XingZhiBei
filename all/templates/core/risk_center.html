@@ -1,0 +1,517 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}风险中心 · 30 分钟房颤筛查{% endblock %}
+
+{% block extra_css %}
+<style>
+    .level-card { border-radius: 14px; color: #fff; padding: 22px; }
+    .level-low { background: linear-gradient(135deg, #34a853, #1e7e34); }
+    .level-medium { background: linear-gradient(135deg, #f0ad4e, #d98200); }
+    .level-high { background: linear-gradient(135deg, #e04b4b, #a71d2a); }
+    .level-unassessed { background: linear-gradient(135deg, #8a94a6, #5c6577); }
+    .level-card .p30 { font-size: 2.4rem; font-weight: 700; line-height: 1.1; }
+    .metric-label { font-size: .78rem; opacity: .85; }
+    .tau { font-variant-numeric: tabular-nums; }
+    #waveCanvas { width: 100%; height: 150px; background: #0f172a; border-radius: 8px; }
+    .evidence-strong { color: #1e7e34; }
+    .evidence-weak { color: #b8860b; }
+    .evidence-insufficient { color: #6c757d; }
+    .timeline-dot { width: 8px; height: 8px; border-radius: 50%; background: #667eea; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="container py-4">
+    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+        <h2 class="mb-0"><i class="bi bi-activity"></i> 风险中心</h2>
+        <div>
+            <a class="btn btn-sm btn-outline-secondary" href="{% url 'recheck_center' %}">
+                <i class="bi bi-list-check"></i> 复核任务
+            </a>
+            <button class="btn btn-sm btn-primary" id="refreshBtn">
+                <i class="bi bi-arrow-clockwise"></i> 刷新
+            </button>
+        </div>
+    </div>
+
+    <div class="alert alert-warning py-2 small">
+        <i class="bi bi-info-circle"></i> {{ disclaimer }}
+    </div>
+
+    <div class="row g-3 mb-3">
+        <div class="col-lg-4">
+            <div class="level-card level-{{ state.level|default:'unassessed' }}" id="levelCard">
+                <div class="d-flex justify-content-between align-items-start">
+                    <div>
+                        <div class="metric-label">当前筛查等级</div>
+                        <div class="h4 mb-1" id="levelText">{{ state.level_text|default:'未评估' }}</div>
+                    </div>
+                    <i class="bi bi-heart-pulse fs-3"></i>
+                </div>
+                <div class="mt-3">
+                    <div class="metric-label">未来 30 分钟房颤概率 p30</div>
+                    <div class="p30 tau" id="p30Value">
+                        {% if state.p30 is not None %}{{ state.p30|floatformat:3 }}{% else %}—{% endif %}
+                    </div>
+                    <div class="small" id="p30Ci">
+                        {% if state.ci %}95% CI {{ state.ci.0|floatformat:3 }} – {{ state.ci.1|floatformat:3 }}{% else %}数据不足，暂无法给出区间{% endif %}
+                    </div>
+                </div>
+                <div class="row g-2 mt-3 small">
+                    <div class="col-6">
+                        <div class="metric-label">证据等级</div>
+                        <div id="evidence">
+                            {% if state.evidence_level == 'strong' %}强{% elif state.evidence_level == 'weak' %}弱{% else %}不足{% endif %}
+                        </div>
+                    </div>
+                    <div class="col-6">
+                        <div class="metric-label">下次复核</div>
+                        <div id="nextRecheck">
+                            {% if state.next_recheck_at %}{{ state.next_recheck_at|date:'m-d H:i' }}{% else %}—{% endif %}
+                        </div>
+                    </div>
+                    <div class="col-6">
+                        <div class="metric-label">基线版本</div>
+                        <div id="baselineVersion">
+                            {% if state.baseline %}v{{ state.baseline.version }}{% else %}未建立{% endif %}
+                        </div>
+                    </div>
+                    <div class="col-6">
+                        <div class="metric-label">模型状态</div>
+                        <div id="modelStatus">{{ state.model_status|default:'未评估' }}</div>
+                    </div>
+                </div>
+            </div>
+            <div class="card-custom mt-3">
+                <h6 class="mb-2"><i class="bi bi-lightbulb"></i> 主要归因（Top-3）</h6>
+                <ul class="small mb-0 ps-3" id="attributions">
+                    {% for item in state.attributions %}
+                    <li>{{ item.label }}：{{ item.contribution|floatformat:2 }}</li>
+                    {% empty %}
+                    <li class="text-muted">暂无评估数据</li>
+                    {% endfor %}
+                </ul>
+                <div class="small text-muted mt-2" id="reasonText">{{ state.reason }}</div>
+            </div>
+        </div>
+
+        <div class="col-lg-8">
+            <div class="card-custom h-100">
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <h5 class="mb-0"><i class="bi bi-graph-up"></i> p30 趋势（最近 24 小时）</h5>
+                    <small class="text-muted">虚线：中风险 0.10 / 高风险 0.30</small>
+                </div>
+                <div style="position: relative; height: 260px;">
+                    <canvas id="p30Chart"></canvas>
+                </div>
+                <div class="small text-muted mt-2">
+                    每 5 分钟滚动计算、建议每 15 分钟落库一条；曲线缺失时说明尚未产生评估快照。
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="row g-3 mb-3">
+        <div class="col-lg-6">
+            <div class="card-custom h-100">
+                <h5><i class="bi bi-file-earmark-medical"></i> 上传单导联心电</h5>
+                <p class="small text-muted mb-2">
+                    支持 CSV / TXT（逗号或空白分隔的毫伏数值）与 JSON 数组；上传后同步做质量门控，
+                    不合格会直接提示重测，不进入节律分析。
+                </p>
+                <div class="row g-2 align-items-end">
+                    <div class="col-sm-7">
+                        <label class="form-label small mb-1">波形文件</label>
+                        <input type="file" class="form-control form-control-sm" id="ecgFile" accept=".csv,.txt,.json">
+                    </div>
+                    <div class="col-sm-3">
+                        <label class="form-label small mb-1">采样率</label>
+                        <select class="form-select form-select-sm" id="ecgFs">
+                            <option value="250">250 Hz</option>
+                            <option value="500" selected>500 Hz</option>
+                            <option value="1000">1000 Hz</option>
+                        </select>
+                    </div>
+                    <div class="col-sm-2">
+                        <button class="btn btn-sm btn-danger w-100" id="uploadBtn">
+                            <i class="bi bi-upload"></i> 上传
+                        </button>
+                    </div>
+                </div>
+                <div class="form-check form-check-inline small mt-2 ms-1">
+                    <input class="form-check-input" type="checkbox" id="asBaseline">
+                    <label class="form-check-label" for="asBaseline">质量合格且未见异常时设为个人基线</label>
+                </div>
+                <div class="mt-2"><canvas id="waveCanvas" width="600" height="150"></canvas></div>
+                <div class="small mt-2" id="uploadResult"></div>
+            </div>
+        </div>
+
+        <div class="col-lg-6">
+            <div class="card-custom h-100">
+                <div class="d-flex justify-content-between align-items-center">
+                    <h5 class="mb-0"><i class="bi bi-list-check"></i> 待复核任务</h5>
+                    <a class="small" href="{% url 'recheck_center' %}">全部留痕</a>
+                </div>
+                <div class="table-responsive mt-2">
+                    <table class="table table-sm align-middle mb-0">
+                        <thead><tr><th>等级</th><th>到期</th><th>渠道</th><th></th></tr></thead>
+                        <tbody id="taskBody">
+                        {% for task in tasks %}
+                            <tr>
+                                <td><span class="badge bg-{% if task.level == 'high' %}danger{% elif task.level == 'medium' %}warning text-dark{% else %}success{% endif %}">{{ task.level_text }}</span></td>
+                                <td class="small">{{ task.due_at|date:'m-d H:i' }}
+                                    {% if task.overdue %}<span class="badge bg-danger ms-1">已到期</span>{% endif %}
+                                </td>
+                                <td class="small">{{ task.channels }}</td>
+                                <td><button class="btn btn-sm btn-outline-success done-btn" data-id="{{ task.id }}">完成</button></td>
+                            </tr>
+                        {% empty %}
+                            <tr><td colspan="4" class="text-muted small">当前没有待复核任务</td></tr>
+                        {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                <div class="small text-muted mt-2">高风险不设间隔，需立即上传并就医；中风险每日 3 次（最小间隔 4 小时）；低风险默认每 7 天 1 次。</div>
+            </div>
+        </div>
+    </div>
+
+    <div class="row g-3">
+        <div class="col-lg-6">
+            <div class="card-custom h-100">
+                <h5><i class="bi bi-person-vcard"></i> 临床信息</h5>
+                <p class="small text-muted mb-2">用于 CHA2DS2-VA 评分与风险分层，不参与诊断结论。</p>
+                <form id="profileForm" class="row g-2">
+                    <div class="col-6"><label class="form-label small mb-1">年龄</label>
+                        <input type="number" class="form-control form-control-sm" name="age" min="0" max="120" value="{{ profile.age|default_if_none:'' }}"></div>
+                    <div class="col-6"><label class="form-label small mb-1">糖尿病病程（年）</label>
+                        <input type="number" class="form-control form-control-sm" name="diabetes_years" min="0" max="80" value="{{ profile.diabetes_years|default_if_none:'' }}"></div>
+                    <div class="col-6"><label class="form-label small mb-1">HbA1c（%）</label>
+                        <input type="number" step="0.1" class="form-control form-control-sm" name="hba1c" min="3" max="20" value="{{ profile.hba1c|default_if_none:'' }}"></div>
+                    <div class="col-6"><label class="form-label small mb-1">BMI</label>
+                        <input type="number" step="0.1" class="form-control form-control-sm" name="bmi" min="10" max="60" value="{{ profile.bmi|default_if_none:'' }}"></div>
+                    <div class="col-12 d-flex flex-wrap gap-3 mt-1">
+                        <div class="form-check"><input class="form-check-input" type="checkbox" name="hypertension" id="p_htn" {% if profile.hypertension %}checked{% endif %}><label class="form-check-label small" for="p_htn">高血压</label></div>
+                        <div class="form-check"><input class="form-check-input" type="checkbox" name="heart_failure" id="p_hf" {% if profile.heart_failure %}checked{% endif %}><label class="form-check-label small" for="p_hf">心衰</label></div>
+                        <div class="form-check"><input class="form-check-input" type="checkbox" name="stroke" id="p_stroke" {% if profile.stroke %}checked{% endif %}><label class="form-check-label small" for="p_stroke">卒中/TIA</label></div>
+                        <div class="form-check"><input class="form-check-input" type="checkbox" name="vascular_disease" id="p_vasc" {% if profile.vascular_disease %}checked{% endif %}><label class="form-check-label small" for="p_vasc">血管病</label></div>
+                        <div class="form-check"><input class="form-check-input" type="checkbox" name="osa" id="p_osa" {% if profile.osa %}checked{% endif %}><label class="form-check-label small" for="p_osa">OSA</label></div>
+                    </div>
+                    <div class="col-12 mt-1">
+                        <button class="btn btn-sm btn-primary" type="submit">保存临床信息</button>
+                        <span class="small ms-2" id="profileMsg"></span>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <div class="col-lg-6">
+            <div class="card-custom h-100">
+                <h5><i class="bi bi-sliders"></i> 复核与阈值配置</h5>
+                <p class="small text-muted mb-2">
+                    阈值与节奏可配置；修改需管理员，改动记录修改人。
+                    {% if not can_edit_config %}<span class="text-danger">当前账号只读。</span>{% endif %}
+                </p>
+                <form id="configForm" class="row g-2">
+                    <div class="col-6"><label class="form-label small mb-1">高风险阈值 p30</label>
+                        <input type="number" step="0.01" class="form-control form-control-sm" name="p30_high" value="{{ config.p30_high }}" {% if not can_edit_config %}disabled{% endif %}></div>
+                    <div class="col-6"><label class="form-label small mb-1">中风险阈值 p30</label>
+                        <input type="number" step="0.01" class="form-control form-control-sm" name="p30_medium" value="{{ config.p30_medium }}" {% if not can_edit_config %}disabled{% endif %}></div>
+                    <div class="col-6"><label class="form-label small mb-1">低风险间隔（天）</label>
+                        <select class="form-select form-select-sm" name="low_interval_days" {% if not can_edit_config %}disabled{% endif %}>
+                            {% for opt in config.low_interval_options %}<option value="{{ opt }}" {% if opt == config.low_interval_days %}selected{% endif %}>{{ opt }}</option>{% endfor %}
+                        </select></div>
+                    <div class="col-6"><label class="form-label small mb-1">中风险每日次数</label>
+                        <input type="number" class="form-control form-control-sm" name="medium_per_day" value="{{ config.medium_per_day }}" min="1" max="24" {% if not can_edit_config %}disabled{% endif %}></div>
+                    <div class="col-6"><label class="form-label small mb-1">中风险最小间隔（小时）</label>
+                        <input type="number" class="form-control form-control-sm" name="medium_min_interval_hours" value="{{ config.medium_min_interval_hours }}" min="1" max="72" {% if not can_edit_config %}disabled{% endif %}></div>
+                    <div class="col-6"><label class="form-label small mb-1">同等级最长停留（天）</label>
+                        <input type="number" class="form-control form-control-sm" name="max_same_level_days" value="{{ config.max_same_level_days }}" min="1" max="365" {% if not can_edit_config %}disabled{% endif %}></div>
+                    <div class="col-6"><label class="form-label small mb-1">每人每日告警上限</label>
+                        <input type="number" class="form-control form-control-sm" name="daily_alert_cap" value="{{ config.daily_alert_cap }}" min="1" max="20" {% if not can_edit_config %}disabled{% endif %}></div>
+                    <div class="col-6"><label class="form-label small mb-1">升级确认次数</label>
+                        <input type="number" class="form-control form-control-sm" name="escalation_confirmations" value="{{ config.escalation_confirmations }}" min="1" max="5" {% if not can_edit_config %}disabled{% endif %}></div>
+                    <div class="col-12 mt-1">
+                        {% if can_edit_config %}<button class="btn btn-sm btn-primary" type="submit">保存配置</button>{% endif %}
+                        <span class="small ms-2" id="configMsg"></span>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <div class="card-custom mt-3">
+        <h5><i class="bi bi-clock-history"></i> 最近心电记录</h5>
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+                <thead><tr><th>采集时间</th><th>状态</th><th>结论</th><th>质量分</th><th>心率</th><th>节律不规整度</th><th></th></tr></thead>
+                <tbody>
+                {% for r in ecgs %}
+                    <tr>
+                        <td class="small">{{ r.sampled_at|date:'m-d H:i' }}</td>
+                        <td class="small">{% if r.status == 'analyzed' %}<span class="badge bg-success">已分析</span>{% else %}<span class="badge bg-secondary">不合格</span>{% endif %}</td>
+                        <td class="small">{{ r.conclusion_text }}</td>
+                        <td class="small">{{ r.quality_score }}</td>
+                        <td class="small">{{ r.heart_rate|floatformat:0|default:'—' }}</td>
+                        <td class="small">{% if r.af_probability is not None %}{{ r.af_probability|floatformat:3 }}{% else %}—{% endif %}</td>
+                        <td><button class="btn btn-sm btn-outline-secondary wave-btn" data-id="{{ r.id }}">看波形</button></td>
+                    </tr>
+                {% empty %}
+                    <tr><td colspan="7" class="text-muted small">还没有心电记录</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="{% static 'vendor/chart.umd.js' %}"></script>
+{{ history|json_script:"history-data" }}
+<script>
+(function () {
+    'use strict';
+    const API_BASE = "{{ risk_api_base }}";
+    const DISCLAIMER = "{{ disclaimer|escapejs }}";
+    const historyData = JSON.parse(document.getElementById('history-data').textContent || '[]');
+    const COLORS = {low: '#28a745', medium: '#ffc107', high: '#dc3545', unassessed: '#6c757d'};
+
+    function api(path, options) {
+        const opts = Object.assign({credentials: 'same-origin', headers: {}}, options || {});
+        if (opts.body && !opts.headers['Content-Type']) {
+            opts.headers['Content-Type'] = 'application/json';
+        }
+        opts.headers['X-Requested-With'] = 'XMLHttpRequest';
+        return fetch(API_BASE + path, opts).then(function (resp) {
+            return resp.json().catch(function () { return {}; }).then(function (data) {
+                if (!resp.ok) {
+                    const msg = data.detail || data.message || ('请求失败（HTTP ' + resp.status + '）');
+                    throw new Error(msg);
+                }
+                return data;
+            });
+        });
+    }
+
+    function fmt(v, digits) {
+        return (v === null || v === undefined || isNaN(v)) ? '—' : Number(v).toFixed(digits);
+    }
+
+    // ---------- p30 曲线 ----------
+    let chart = null;
+    function renderChart(points) {
+        const labels = points.map(function (p) { return new Date(p.t).toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit'}); });
+        const values = points.map(function (p) { return p.p30; });
+        const ctx = document.getElementById('p30Chart');
+        if (!ctx) { return; }
+        const data = {
+            labels: labels,
+            datasets: [
+                {label: 'p30', data: values, borderColor: '#667eea', backgroundColor: 'rgba(102,126,234,.15)', fill: true, tension: .25, pointRadius: 2},
+                {label: '高风险 0.30', data: labels.map(function () { return 0.30; }), borderColor: '#dc3545', borderDash: [6, 6], pointRadius: 0, borderWidth: 1},
+                {label: '中风险 0.10', data: labels.map(function () { return 0.10; }), borderColor: '#ffc107', borderDash: [6, 6], pointRadius: 0, borderWidth: 1}
+            ]
+        };
+        if (chart) {
+            chart.data = data;
+            chart.update();
+            return;
+        }
+        chart = new Chart(ctx, {
+            type: 'line',
+            data: data,
+            options: {
+                responsive: true, maintainAspectRatio: false,
+                animation: false,
+                scales: {
+                    y: {min: 0, max: 0.5, ticks: {callback: function (v) { return v.toFixed(2); }},
+                        title: {display: true, text: '未来 30 分钟房颤概率'}},
+                    x: {ticks: {maxTicksLimit: 8}}
+                },
+                plugins: {legend: {labels: {boxWidth: 12, font: {size: 10}}}}
+            }
+        });
+    }
+    renderChart(historyData);
+
+    // ---------- 当前状态 ----------
+    function paintState(st) {
+        const level = st.level || 'unassessed';
+        const card = document.getElementById('levelCard');
+        card.className = 'level-card level-' + level;
+        document.getElementById('levelText').textContent = st.level_text || '未评估';
+        document.getElementById('p30Value').textContent = st.p30 === null || st.p30 === undefined ? '—' : fmt(st.p30, 3);
+        document.getElementById('p30Ci').textContent = st.ci ? ('95% CI ' + fmt(st.ci[0], 3) + ' – ' + fmt(st.ci[1], 3)) : '数据不足，暂无法给出区间';
+        const evidenceText = {strong: '强', weak: '弱', insufficient: '不足'}[st.evidence_level] || '不足';
+        document.getElementById('evidence').textContent = evidenceText;
+        document.getElementById('nextRecheck').textContent = st.next_recheck_at ? new Date(st.next_recheck_at).toLocaleString('zh-CN', {month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'}) : '—';
+        document.getElementById('baselineVersion').textContent = st.baseline ? ('v' + st.baseline.version) : '未建立';
+        document.getElementById('modelStatus').textContent = st.model_status || '未评估';
+        const list = document.getElementById('attributions');
+        list.innerHTML = '';
+        (st.attributions || []).slice(0, 3).forEach(function (item) {
+            const li = document.createElement('li');
+            li.textContent = (item.label || item.feature || '特征') + '：' + fmt(item.contribution, 2);
+            list.appendChild(li);
+        });
+        if (!list.children.length) {
+            list.innerHTML = '<li class="text-muted">暂无评估数据</li>';
+        }
+    }
+
+    function refresh() {
+        api('/api/risk/current').then(function (data) {
+            paintState(data.state || {});
+            return api('/api/risk/history?hours=24');
+        }).then(function (data) {
+            renderChart(data.points || []);
+        }).catch(function (err) {
+            console.warn('[风险中心] 刷新失败：', err.message);
+        });
+    }
+    document.getElementById('refreshBtn').addEventListener('click', refresh);
+
+    // ---------- 波形绘制 ----------
+    function drawWave(samples) {
+        const canvas = document.getElementById('waveCanvas');
+        const dpr = window.devicePixelRatio || 1;
+        const width = canvas.clientWidth || 600;
+        const height = 150;
+        canvas.width = width * dpr;
+        canvas.height = height * dpr;
+        const ctx = canvas.getContext('2d');
+        ctx.scale(dpr, dpr);
+        ctx.clearRect(0, 0, width, height);
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, width, height);
+        if (!samples || !samples.length) { return; }
+        let min = Infinity, max = -Infinity;
+        samples.forEach(function (v) { if (v < min) min = v; if (v > max) max = v; });
+        const pad = (max - min) * 0.1 || 1;
+        min -= pad; max += pad;
+        const perBucket = Math.max(1, Math.floor(samples.length / width));
+        ctx.strokeStyle = '#4ade80';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let x = 0; x < width; x++) {
+            const start = x * perBucket;
+            if (start >= samples.length) { break; }
+            let lo = Infinity, hi = -Infinity;
+            for (let i = start; i < Math.min(samples.length, start + perBucket); i++) {
+                if (samples[i] < lo) lo = samples[i];
+                if (samples[i] > hi) hi = samples[i];
+            }
+            const y1 = height - (hi - min) / (max - min) * height;
+            const y2 = height - (lo - min) / (max - min) * height;
+            ctx.moveTo(x + .5, y1);
+            ctx.lineTo(x + .5, y2);
+        }
+        ctx.stroke();
+    }
+
+    function parseSamples(text) {
+        const trimmed = (text || '').trim();
+        if (!trimmed) { throw new Error('文件为空'); }
+        if (trimmed[0] === '[') {
+            const arr = JSON.parse(trimmed);
+            if (!Array.isArray(arr)) { throw new Error('JSON 必须是数值数组'); }
+            return arr;
+        }
+        return trimmed.split(/[\s,;]+/).filter(function (v) { return v !== ''; }).map(Number);
+    }
+
+    // ---------- 上传 ----------
+    document.getElementById('uploadBtn').addEventListener('click', function () {
+        const input = document.getElementById('ecgFile');
+        const result = document.getElementById('uploadResult');
+        if (!input.files || !input.files.length) {
+            result.innerHTML = '<span class="text-danger">请先选择波形文件</span>';
+            return;
+        }
+        const file = input.files[0];
+        const reader = new FileReader();
+        reader.onload = function () {
+            let samples;
+            try { samples = parseSamples(String(reader.result)); }
+            catch (err) { result.innerHTML = '<span class="text-danger">解析失败：' + err.message + '</span>'; return; }
+            const fs = Number(document.getElementById('ecgFs').value);
+            drawWave(samples);
+            result.innerHTML = '<span class="text-muted">质量门控与节律分析中…</span>';
+            api('/api/ecg/upload', {
+                method: 'POST',
+                body: JSON.stringify({
+                    samples: samples, sample_rate: fs, unit: 'mV',
+                    lead_count: 1, source: 'manual',
+                    device_id: 'web-upload', notes: '网页上传 ' + file.name
+                })
+            }).then(function (data) {
+                const cls = data.ok ? 'text-success' : 'text-danger';
+                result.innerHTML = '<span class="' + cls + '">' + (data.message || data.conclusion_text || '') + '</span>' +
+                    ' <span class="text-muted small">质量分 ' + (data.quality ? data.quality.score : '—') +
+                    (data.heart_rate ? ' / 心率 ' + fmt(data.heart_rate, 0) + ' bpm' : '') + '</span>';
+                if (data.ok && document.getElementById('asBaseline').checked && data.record_id) {
+                    return api('/api/ecg/' + data.record_id + '/baseline', {method: 'POST'})
+                        .then(function (res) { result.innerHTML += ' <span class="text-success small">已设为基线 v' + res.baseline.version + '</span>'; })
+                        .catch(function (err) { result.innerHTML += ' <span class="text-warning small">基线未建立：' + err.message + '</span>'; });
+                }
+            }).then(function () { refresh(); })
+              .catch(function (err) { result.innerHTML = '<span class="text-danger">' + err.message + '</span>'; });
+        };
+        reader.readAsText(file);
+    });
+
+    // ---------- 复核完成 / 看波形 ----------
+    document.querySelectorAll('.done-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            api('/api/recheck/' + btn.dataset.id + '/done', {method: 'POST', body: JSON.stringify({note: '网页标记完成'})})
+                .then(function () { btn.closest('tr').remove(); refresh(); })
+                .catch(function (err) { alert(err.message); });
+        });
+    });
+    document.querySelectorAll('.wave-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            api('/api/ecg/' + btn.dataset.id + '/waveform').then(function (data) {
+                drawWave(data.samples);
+                window.scrollTo({top: document.getElementById('waveCanvas').getBoundingClientRect().top + window.scrollY - 200, behavior: 'smooth'});
+            }).catch(function (err) { alert(err.message); });
+        });
+    });
+
+    // ---------- 临床资料 ----------
+    document.getElementById('profileForm').addEventListener('submit', function (event) {
+        event.preventDefault();
+        const form = event.target;
+        const payload = {};
+        ['age', 'diabetes_years', 'hba1c', 'bmi'].forEach(function (key) {
+            const val = form.elements[key].value;
+            if (val !== '') { payload[key] = Number(val); }
+        });
+        ['hypertension', 'heart_failure', 'stroke', 'vascular_disease', 'osa'].forEach(function (key) {
+            payload[key] = form.elements[key].checked;
+        });
+        api('/api/risk/profile', {method: 'PUT', body: JSON.stringify(payload)})
+            .then(function () { document.getElementById('profileMsg').textContent = '已保存'; })
+            .catch(function (err) { document.getElementById('profileMsg').textContent = err.message; });
+    });
+
+    // ---------- 配置 ----------
+    const configForm = document.getElementById('configForm');
+    configForm.addEventListener('submit', function (event) {
+        event.preventDefault();
+        const payload = {};
+        configForm.querySelectorAll('input, select').forEach(function (el) {
+            if (el.disabled || !el.name) { return; }
+            payload[el.name] = el.type === 'number' ? Number(el.value) : (el.name === 'low_interval_days' ? Number(el.value) : el.value);
+        });
+        api('/api/risk/config', {method: 'PUT', body: JSON.stringify(payload)})
+            .then(function () { document.getElementById('configMsg').textContent = '配置已保存'; })
+            .catch(function (err) { document.getElementById('configMsg').textContent = err.message; });
+    });
+
+    refresh();
+})();
+</script>
+{% endblock %}

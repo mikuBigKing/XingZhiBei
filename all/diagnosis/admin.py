@@ -9,6 +9,9 @@ from .models import (Alert, AlertSettings, DiagnosisRecord, FeedbackRecord,
                      GlucoseRecord, GlucoseSample, LoginAttempt, Organization,
                      OrgMembership, ResidentAuthorization, VisitRecord)
 
+# 30 分钟房颤风险预警的 9 张新表（v1.0）独立注册，导入即完成 admin 注册
+from . import admin_risk  # noqa: E402,F401
+
 
 @admin.register(DiagnosisRecord)
 class DiagnosisRecordAdmin(admin.ModelAdmin):
