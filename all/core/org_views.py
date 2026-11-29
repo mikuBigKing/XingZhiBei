@@ -223,26 +223,39 @@ def org_stats(request):
 
 @login_required
 def org_overview_json(request):
-    """机构端 JSON：机构可见的居民概况（默认全部个人账户）。
+    """机构端 JSON：本机构已授权居民的概况。
 
-    口径：
-    - 个人账户 = is_active 且非 staff/superuser 的 User；
-    - 授权状态来自 ResidentAuthorization（有效=已授权），未授权仍返回并标注，
-      由机构端决定展示方式，不在接口层静默丢弃；
+    权限口径（隐私红线）：
+    - 机构成员：只看本机构 ResidentAuthorization 有效授权的居民；
+    - staff / superuser：系统管理员，可看全量个人账户（演示与运维用途）；
+    - 其他登录用户：直接 403，绝不返回任何居民数据。
+    - 停用账号一律排除；
     - 风险等级优先取最新 GlucoseRecord.risk_level，缺失时按血糖阈值计算，
       与后端 get_risk_level 的 70/85 阈值一致；
     - 只读接口：不写库、不触发模型推理。
     """
     membership = get_org_membership(request.user)
-    # 原型演示阶段：登录用户均可只读查看个人账户概览；
-    # 生产环境应改为「机构成员或 staff」校验（membership 判定已保留）。
-    can_manage = bool(membership) or bool(request.user.is_staff or request.user.is_superuser)
+    is_admin = bool(request.user.is_staff or request.user.is_superuser)
+    if membership is None and not is_admin:
+        return JsonResponse(
+            {'status': 'error', 'message': '仅机构账号或管理员可查看居民概览'},
+            status=403,
+        )
 
     org = membership.org if membership else None
+    if org is not None:
+        resident_ids = list(_authorized_ids(org))
+    else:
+        # 管理员视角：全量个人账户（演示/运维），与页面端 org_dashboard 口径一致
+        resident_ids = list(
+            User.objects.filter(is_active=True, is_staff=False, is_superuser=False)
+            .values_list('id', flat=True))
+    can_manage = True
+
     latest_glucose = GlucoseRecord.objects.filter(user=OuterRef('pk')).order_by('-record_date', '-id')
     latest_af = DiagnosisRecord.objects.filter(user=OuterRef('pk')).order_by('-diagnosis_date', '-id')
     users = (User.objects
-             .filter(is_active=True, is_staff=False, is_superuser=False)
+             .filter(id__in=resident_ids, is_active=True, is_staff=False, is_superuser=False)
              .annotate(
                  g_value=Subquery(latest_glucose.values('glucose')[:1]),
                  g_risk=Subquery(latest_glucose.values('risk_level')[:1]),
@@ -253,9 +266,7 @@ def org_overview_json(request):
                  af_time=Subquery(latest_af.values('diagnosis_date')[:1]),
              ).order_by('id'))
 
-    authorized_ids = set()
-    if org:
-        authorized_ids = set(authorized_residents(org).values_list('resident_id', flat=True))
+    authorized_ids = set(resident_ids)
 
     def _fmt(dt):
         return timezone.localtime(dt).strftime('%m-%d %H:%M') if dt else ''
@@ -286,19 +297,22 @@ def org_overview_json(request):
             'af': round(float(u.af_prob) * 100, 2) if u.af_prob is not None else None,
             'updated': _fmt(updated),
             'updated_at': updated.isoformat() if updated else None,
-            'status': (('已授权' if (u.id in authorized_ids) else '待授权') if org else '未归属'),
+            'status': (('已授权' if (u.id in authorized_ids) else '待授权')
+                       if org is not None else '未归属'),
             'org': org.name if org else '',
         })
 
     alerts = (Alert.objects
-              .filter(user__is_active=True, user__is_staff=False, user__is_superuser=False)
+              .filter(user_id__in=resident_ids, user__is_active=True)
               .select_related('user').order_by('-created_at')[:200])
     alert_rows = [{
         'id': 'AL-%04d' % a.id,
         'resident_id': 'U-%04d' % a.user_id,
         'time': _fmt(a.created_at),
         'level': a.level,
-        'source': {'glucose': '血糖链路', 'af': '房颤链路'}.get(a.category, '联合风险'),
+        'source': {'glucose': '血糖链路', 'af': '房颤链路',
+                   'af_risk': '房颤风险链路',
+                   'glucose_forecast': '血糖预测链路'}.get(a.category, '联合风险'),
         'title': a.title,
         'state': '已确认' if a.is_read else '待处理',
     } for a in alerts]

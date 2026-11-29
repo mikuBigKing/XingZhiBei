@@ -234,7 +234,12 @@ def resolve_habit(user, segments, cfg: dict, *, persist: bool = False):
     pipeline = _pipeline()
     min_days = int(cfg['habit_min_days'])
     fitted = pipeline.fit_habit(segments) if segments else None
-    if fitted is not None and int(fitted.n_days) >= min_days:
+    # 只数「有数据的日期」会被 4 天×2 小时这类稀疏数据骗过，再要求覆盖一半以上的
+    # 15 分钟时段（96 桶里至少 48 个桶有样本），否则 120.0 常量插值会冒充个人画像。
+    covered_bins = len({int((t.hour * 60 + t.minute) // 15)
+                        for seg in (segments or []) for t in seg.ts})
+    if (fitted is not None and int(fitted.n_days) >= min_days
+            and covered_bins >= 48):
         if persist:
             GlucoseHabit.objects.update_or_create(user=user, defaults=_habit_defaults(fitted, 'user'))
         return fitted, 'user'
@@ -331,18 +336,18 @@ def forecast(user, *, now=None, persist: bool = False, config=None, model=None) 
         return {'status': 'unavailable', 'reason': 'insufficient_history',
                 'message': ERROR_MESSAGES['insufficient_history']}
 
-    latest_sample_ts = samples[-1][0]
-    anchor_local = segments[-1].ts[-1].to_pydatetime()
-    # 数据新鲜度 = 当前时刻 - 最后一条采样点（不是 - 网格锚点；锚点本身就晚于末条）
+    # 新鲜度必须按「真正参与预测的锚点」算：最新单点凑不成连续段时会被
+    # build_grid 丢弃，旧段仍是输入；用 samples[-1] 会误报 data_age_min=0，
+    # 并据旧曲线发出低血糖 Alert（P1-02）。
+    series = segments[-1]
+    anchor_local = series.ts[-1].to_pydatetime()
     now_local = _local_naive(now)
-    age_min = max(0.0, (now_local - latest_sample_ts).total_seconds() / 60.0)
+    age_min = max(0.0, (now_local - _local_naive(anchor_local)).total_seconds() / 60.0)
     if age_min > float(cfg['stale_min']):
         return {'status': 'unavailable', 'reason': 'stale_data',
                 'message': f"最近一次连续血糖数据距今 {int(age_min)} 分钟，"
                            f"已超过 {int(cfg['stale_min'])} 分钟",
                 'data_age_min': int(age_min)}
-
-    series = segments[-1]
     max_steps = max(int(cfg['feature_window_min']) // 5, 60)
     if len(series) > max_steps:
         series = pipeline.CgmSeries(ts=series.ts[-max_steps:],
@@ -422,8 +427,13 @@ def maybe_alert_forecast(user, snapshot, cfg: dict):
     payload = snapshot.payload or {}
     warning = payload.get('warning') or ''
     suggestion = payload.get('suggestion') or ''
-    message = (f"当前 {snapshot.current_value:.0f} mg/dL，"
-               f"预计 {snapshot.pred_min_eta_min} 分钟后最低 {snapshot.pred_min:.0f} mg/dL。"
+    # pred_min / pred_min_eta_min 允许为空（旧快照、手工数据）：None 格式化会
+    # 抛 TypeError，把整条 /run 请求变成 500。
+    current_value = snapshot.current_value or 0.0
+    pred_min = snapshot.pred_min if snapshot.pred_min is not None else current_value
+    eta = snapshot.pred_min_eta_min if snapshot.pred_min_eta_min is not None else 0
+    message = (f"当前 {current_value:.0f} mg/dL，"
+               f"预计 {eta} 分钟后最低 {pred_min:.0f} mg/dL。"
                f" {warning} {suggestion}").strip()
     try:
         import health_core as hc
@@ -582,10 +592,15 @@ def scan_forecasts(*, max_users: int = 200, persist: bool = True,
     from diagnosis.models import GlucoseSample
 
     now = now or dj_timezone.now()
-    recent = GlucoseSample.objects.filter(created_at__gte=now - timedelta(days=1))
+    # 先排除停用账号再截断，否则停用用户会占用 max_users 名额；固定排序保证可复现。
+    recent = GlucoseSample.objects.filter(
+        created_at__gte=now - timedelta(days=1),
+        user__is_active=True,
+    )
     if usernames:
         recent = recent.filter(user__username__in=list(usernames))
-    user_ids = list(recent.values_list('user_id', flat=True).distinct()[:max(1, int(max_users))])
+    user_ids = list(recent.order_by('user_id')
+                    .values_list('user_id', flat=True).distinct()[:max(1, int(max_users))])
 
     summary = {
         'scanned_at': dj_timezone.localtime(now).isoformat(),

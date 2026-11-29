@@ -1,6 +1,7 @@
 # 溯光守律 · 合并后统一依赖清单
 # 适用范围：all/ (Django 主系统) + yc/glucose_prediction_system/ (FastAPI 预警服务)
-# 实测环境：Python 3.12.10 / Windows。训练脚本额外依赖见下方注释。
+# 实测环境：Python 3.12（生产 venv 实测 3.12.16）/ Windows 开发 + Ubuntu 26.04 生产。
+# torch 建议装 CPU 轮子：pip install torch --index-url https://download.pytorch.org/whl/cpu
 # 安装：pip install -r requirements.txt
 
 # --- Web 框架 ---
@@ -28,10 +29,12 @@ cryptography>=42.0  # 静态敏感字段加密（阶段5，Fernet）
 # （精度略降但不会崩溃）。生产建议固定安装，版本上限 2.0 以避开大版本 API 变动。
 scipy>=1.11,<2.0
 
-# --- 可选：生产部署 ---
-# gunicorn>=22.0        # Linux 下替代 runserver
-# python-multipart>=0.0.9  # FastAPI 文件上传场景
-# psycopg[binary]>=3.1  # 仅当 DJANGO_DB_ENGINE=postgresql 时需要（阶段5）
+# --- 生产部署（生产环境必装；systemd 直接调用 gunicorn，默认数据库是 PostgreSQL）---
+gunicorn>=22.0
+psycopg[binary]>=3.1
+
+# --- 可选 ---
+# python-multipart>=0.0.9  # 仅当 FastAPI 需要表单/文件上传（multipart）时；当前接口只收 JSON
 
 # 前端依赖独立管理：yc/glucose_prediction_system/frontend/package.json
 # (Vite + React + ECharts + axios，使用 npm install / npm run dev)

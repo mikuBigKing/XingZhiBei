@@ -87,8 +87,8 @@
     },
     {
       "file": "risk30_logistic.json",
-      "sha256": "eaec06e5b7bfe13cba57428e20e7672d8d64da51a5bb6b5e1c48d21477b2d21e",
-      "size": 1645,
+      "sha256": "893a6e964a0214d75a819e16b266e58ae05eea0bd968df9adedd54c3fb6e4335",
+      "size": 1712,
       "role": "risk30_model",
       "spec": "未来 30 分钟房颤概率 p30 的基线 Logistic（16 维特征，先验权重、未校准）；trained=false，仅作筛查排序",
       "trainer": "待接入真实标签后由训练脚本产出同结构 JSON",
@@ -96,13 +96,13 @@
         "all/ecg/risk.py"
       ],
       "required": true,
-      "version": 1,
+      "version": 2,
       "trained_at": null
     },
     {
       "file": "ecg_quality_rules.json",
-      "sha256": "53e04dd431dc108c7d280b8ae545739ee9b4d78baa58aa2b90d712f902a607d0",
-      "size": 884,
+      "sha256": "671b68cefe3fffeabd9ba7a626c596cffa0d757f203fef1240f81e35b7cdb92f",
+      "size": 931,
       "role": "ecg_rules",
       "spec": "ECG 波形校验 / 质量门控 / 节律筛查 / 基线比对阈值（JSON 配置，非权重）",
       "trainer": "人工维护",
@@ -110,7 +110,7 @@
         "all/ecg/signal.py"
       ],
       "required": false,
-      "version": 1,
+      "version": 2,
       "trained_at": null
     },
     {
@@ -219,6 +219,15 @@
     }
   ],
   "changelog": [
+    {
+      "date": "2026-11-29",
+      "file": "risk30_logistic.json, ecg_quality_rules.json",
+      "from_version": 1,
+      "to_version": 2,
+      "reason": "修正登记值：此前 sha256/size 与文件实际内容不符（文件在 24e7a8d/387b265 更新但清单未同步），导致 model_registry.checked_path 拒绝加载、/api/risk/* 与 ECG 规则全部失败；本次只改登记值，文件字节未动",
+      "backup": null,
+      "operator": "全仓库审计 2026-11-29"
+    },
     {
       "date": "2026-11-29",
       "file": "risk30_logistic.json, ecg_quality_rules.json",

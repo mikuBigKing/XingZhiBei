@@ -39,6 +39,7 @@
                             {% if a.email_sent %}<span class="text-success">已发送</span>
                             {% elif a.email_note == 'disabled' %}未启用（可在右侧设置开启）
                             {% elif a.email_note == 'dnd' %}免打扰时段内跳过
+                            {% elif a.email_note == 'no_email' %}<span class="text-warning">账号未配置邮箱，未发送</span>
                             {% elif a.email_note == 'failed' %}发送失败
                             {% else %}未发送{% endif %}
                         </small>

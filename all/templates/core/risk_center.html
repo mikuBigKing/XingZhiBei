@@ -316,6 +316,10 @@
         }
         opts.headers['X-Requested-With'] = 'XMLHttpRequest';
         return fetch(API_BASE + path, opts).then(function (resp) {
+            if (resp.status === 413) {
+                // nginx 在进应用前直接拒绝超限请求（返回 HTML），r.json() 必然解析失败
+                throw new Error('上传内容超过服务器 12MB 上限，请裁剪或分段后重试');
+            }
             return resp.json().catch(function () { return {}; }).then(function (data) {
                 if (!resp.ok) {
                     throw new Error(errorMessage(data, resp));
@@ -445,7 +449,7 @@
     }
 
     const MAX_SAMPLES = 200000;              // 与后端 MAX_BATCH_SAMPLES 一致
-    const MAX_FILE_BYTES = 10 * 1024 * 1024; // 20 万样本 CSV 约 2 MB，留足余量
+    const MAX_FILE_BYTES = 10 * 1024 * 1024; // 20 万样本 CSV 约 2 MB；必须小于 nginx client_max_body_size=12m
 
     function keepFinite(values) {
         // split→Number 会得到 NaN（表头、空列、千分位等）；NaN 经

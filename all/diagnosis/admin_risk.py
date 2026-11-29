@@ -34,6 +34,10 @@ class EcgRecordAdmin(admin.ModelAdmin):
         # 记录只能来自设备上传/接口，后台不提供手工造记录入口
         return False
 
+    def has_delete_permission(self, request, obj=None):
+        # 审计记录不允许后台删除（与 add/change 一致）
+        return False
+
 
 @admin.register(EcgBaseline)
 class EcgBaselineAdmin(admin.ModelAdmin):
@@ -44,6 +48,10 @@ class EcgBaselineAdmin(admin.ModelAdmin):
     ordering = ('-version',)
     readonly_fields = ('template', 'created_at', 'device_id', 'valid_until',
                        'mean_hr', 'rr_cv', 'rmssd_ms', 'replaced_version')
+
+    def has_add_permission(self, request):
+        # 基线只能由 set_baseline 的质量门控生成，后台不可手工造
+        return False
 
 
 @admin.register(RiskProfile)
@@ -153,4 +161,4 @@ class DeviceTokenAdmin(admin.ModelAdmin):
                     'expires_at', 'revoked_at')
     list_filter = ('revoked_at',)
     search_fields = ('user__username', 'device_id')
-    readonly_fields = ('token_hash', 'created_at', 'expires_at')
+    readonly_fields = ('token_hash', 'created_at')

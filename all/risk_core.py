@@ -175,7 +175,17 @@ def risk_model():
 
 
 def ecg_rules():
-    path = model_registry.checked_path('ecg_quality_rules.json')
+    """读取 ECG 质量/节律规则；文件缺失或哈希不符时降级到内置默认规则。
+
+    ecg_quality_rules.json 在 manifest 里登记为 required=false（属于可替换的
+    阈值配置），但运行时又是必需输入：checked_path 失败若直接抛出，会让
+    /api/ecg/* 整条链路 500。这里显式降级并留 warning，保证筛查可用。
+    """
+    try:
+        path = model_registry.checked_path('ecg_quality_rules.json')
+    except Exception as exc:  # noqa: BLE001 - 任何校验失败都只能是降级
+        logger.warning('ECG 规则资产校验失败，降级为内置默认规则：%s', exc)
+        return ecg_signal.load_rules(None)
     return ecg_signal.load_rules(path)
 
 
@@ -549,6 +559,7 @@ def grade(user, computed, red_flags=None, weak_evidence=None, ecg_conclusion=Non
             (computed or {}).get('p30'), None,
             profile=profile, red_flags=red_flags, weak_evidence=weak_evidence,
             recent_event=recent_event, ecg_conclusion=ecg_conclusion, config=config,
+            evidence_level=(computed or {}).get('evidence_level'),
         )
         current_state = None if fresh else state
         decision = _transition_decision(
@@ -868,7 +879,8 @@ def issue_device_token(user, device_id, scopes=None, expires_at=None):
     DeviceToken.objects.update_or_create(
         user=user, device_id=device_id,
         defaults={'token_hash': _hash_token(token),
-                  'scopes': scopes or ['ecg:upload'], 'revoked_at': None,
+                  'scopes': scopes or ['ecg:upload', 'glucose:upload'],
+                  'revoked_at': None,
                   'expires_at': expires_at},
     )
     return {'ok': True, 'device_id': device_id, 'token': token,
@@ -1025,7 +1037,9 @@ def org_risk_board(user, limit=200):
         rows.append({
             'resident_id': resident_id,
             'display_name': _mask_name(resident['username']),
-            'level': state.level if state else 'low',
+            # 未评估不能伪装成 low：否则前端配色/统计会把「无数据」当「低风险」
+            'level': state.level if state else 'unassessed',
+            'assessed': state is not None,
             'level_text': state.level_text if state else '未评估',
             'p30': resident['latest_p30'],
             'assessed_at': (resident['latest_assessed_at'].isoformat()
@@ -1035,7 +1049,7 @@ def org_risk_board(user, limit=200):
             'reason': (state.reason[:120] if state else ''),
             'unread_alerts': resident['unread_alerts'],
         })
-    rows.sort(key=lambda r: (-grading.LEVEL_ORDER.get(r['level'], 0), r['display_name']))
+    rows.sort(key=lambda r: (-grading.LEVEL_ORDER.get(r['level'], -1), r['display_name']))
     return {'org': membership.org.name, 'count': len(rows), 'total': total,
             'rows': rows, 'generated_at': timezone.now().isoformat()}
 

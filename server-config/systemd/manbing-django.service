@@ -3,13 +3,18 @@
 # 启用：sudo systemctl daemon-reload && sudo systemctl enable --now manbing-django
 #
 # 前置：
-#   /srv/manbing/venv              Python 3.13 venv
+#   /srv/manbing/venv              Python 3.12 venv（实测 3.12.16）
 #   /srv/manbing/releases/current  当前发布目录（符号链接）
 #   /srv/manbing/shared/.env       与 manbing-api 共用的同一份环境变量
 
 [Unit]
 Description=Manbing Django
 After=network.target postgresql.service
+# 与 postgresql 同生命周期，避免 DB 在但服务未起时 Django 拿不到连接
+Wants=postgresql.service
+# 防止配置错误（.env 缺失、DB 口令错）时无限重启刷日志
+StartLimitIntervalSec=60
+StartLimitBurst=10
 
 [Service]
 Type=simple

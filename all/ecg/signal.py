@@ -754,8 +754,11 @@ def analyze(samples, sample_rate, unit='mV', duration_s=None, baseline=None,
         'model_status': 'screening_rule_based',
         # 校验阶段的插值等提示必须透传，否则调用方看不到数据被修补过
         'warnings': list(validated.get('warnings') or []),
-        # 即便被拒也给出 storage 骨架，入库方无需分支判断键是否存在
-        'storage': {'sample_rate': STORAGE_SAMPLE_RATE, 'waveform': [],
+        # 即便被拒也保留重采样波形：质量复核、算法升级后重算、与基线对比都要用；
+        # 只留骨架会让 reanalyze_record / waveform 接口永久 404（原始数据不可回溯）。
+        'storage': {'sample_rate': STORAGE_SAMPLE_RATE,
+                    'waveform': [round(v, 4) for v in
+                                 resample(signal, fs, STORAGE_SAMPLE_RATE)],
                     'model_input': [], 'morphology': None},
     }
     if not quality['ok']:
@@ -774,6 +777,10 @@ def analyze(samples, sample_rate, unit='mV', duration_s=None, baseline=None,
             'status': 'rejected', 'quality': quality,
             'message': 'R 峰识别不稳定，请保持静止、贴合电极后重测',
             'metrics': {'r_peaks': len(peaks), 'hrv': stats},
+            'storage': {'sample_rate': STORAGE_SAMPLE_RATE,
+                        'waveform': [round(v, 4) for v in
+                                     resample(filtered, fs, STORAGE_SAMPLE_RATE)],
+                        'model_input': [], 'morphology': None},
         })
         return result
 

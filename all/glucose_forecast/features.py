@@ -118,10 +118,13 @@ def build_segment_features(series: CgmSeries, habit: HabitProfile,
         meal_rise = np.where(has2, g - g[np.clip(on_idx, 0, n - 1)], np.nan)
         postprandial = np.where(np.isfinite(d2) & (d2 <= 180), 1.0, 0.0)
 
-        ev_dates = np.array([ts[int(i)].date().toordinal() for i in det_arr])
-        ev_order = np.argsort(ev_dates)
-        ev_sorted = ev_dates[ev_order]
-        meals_today = np.searchsorted(ev_sorted, day_key, side="right").astype(float)
+        # 只统计「同一天且已经检测到」的进餐事件：原实现按日期累计全部事件，
+        # 同一天上午的行会把晚上才发生的餐也算进去（前视泄漏），且逐日累加。
+        det_pos = np.asarray(det_arr, dtype=int)
+        det_day = day_key[det_pos]
+        for row in range(n):
+            meals_today[row] = float(np.count_nonzero(
+                (det_day == day_key[row]) & (det_pos <= row)))
 
     # 缺失统一填哨兵值，并加"是否有近期进餐"标志位，保证训练/推理口径一致且矩阵全有限
     base["has_recent_detect"] = np.isfinite(mins_since_detect).astype(float)

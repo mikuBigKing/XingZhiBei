@@ -6,6 +6,7 @@ from django.conf import settings
 from django.db import transaction
 from django.http import JsonResponse
 from django.views.decorators.csrf import ensure_csrf_cookie
+from django.views.decorators.http import require_POST
 import json
 import logging
 import math
@@ -192,11 +193,22 @@ def index(request):
     return render(request, 'core/index.html', context)
 
 
+def client_ip(request):
+    """反代下取 nginx 覆盖写的 X-Real-IP；直连时回退 REMOTE_ADDR。
+
+    不能让登录节流/注册限额直接读 REMOTE_ADDR：nginx 反代后恒为 127.0.0.1，
+    会让所有用户共享同一个计数键（可被匿名者批量锁号 / 阻断注册）。
+    不要信任 X-Forwarded-For 的第一项（客户端可伪造）。
+    """
+    return (request.META.get('HTTP_X_REAL_IP')
+            or request.META.get('REMOTE_ADDR', ''))
+
+
 def login_view(request):
     if request.method == 'POST':
         username = request.POST.get('username') or ''
         password = request.POST.get('password') or ''
-        ip = request.META.get('REMOTE_ADDR', '')
+        ip = client_ip(request)
         identifier = hc.login_identifier(username, ip)
 
         locked, wait_seconds = hc.login_throttle_status(identifier)
@@ -223,7 +235,7 @@ def register_view(request):
         username = (request.POST.get('username') or '').strip()
         password = request.POST.get('password') or ''
         password2 = request.POST.get('password2') or ''
-        ip = request.META.get('REMOTE_ADDR', '')
+        ip = client_ip(request)
 
         if not hc.registration_allowed(ip):
             messages.error(request, '注册过于频繁，请稍后再试')
@@ -247,7 +259,9 @@ def register_view(request):
                   {'show_demo_account': settings.DEBUG})
 
 
+@require_POST
 def logout_view(request):
+    """退出登录只接受 POST：GET 退出可被第三方页面（<img src=/logout/>）触发。"""
     logout(request)
     return redirect('index')
 
@@ -513,14 +527,16 @@ def api_save_glucose(request):
 # 预警中心：站内预警列表 / 已读 / 触达设置（DND 与邮件开关）
 # ============================================================
 @login_required
+@ensure_csrf_cookie
 def alerts_page(request):
     from diagnosis.models import Alert
     alerts = list(Alert.objects.filter(user=request.user)[:100])
-    settings = hc.get_alert_settings(request.user)
+    alert_settings = hc.get_alert_settings(request.user)
     return render(request, 'core/alerts.html', {
         'alerts': alerts,
-        'unread': sum(1 for a in alerts if not a.is_read),
-        'alert_settings': settings,
+        # 未读数用全量计数，与导航徽标一致（列表只显示前 100 条）
+        'unread': hc.unread_alert_count(request.user),
+        'alert_settings': alert_settings,
     })
 
 
@@ -565,7 +581,13 @@ def api_alerts_settings(request):
         data = json.loads(request.body)
         settings, _ = AlertSettings.objects.get_or_create(user=request.user)
         if 'email_enabled' in data:
-            settings.email_enabled = bool(data['email_enabled'])
+            raw_enabled = data['email_enabled']
+            if isinstance(raw_enabled, bool):
+                settings.email_enabled = raw_enabled
+            else:
+                # 字符串 "false"/"0"/"off" 不能被 bool() 判成 True
+                settings.email_enabled = str(raw_enabled).strip().lower() in (
+                    '1', 'true', 'on', 'yes')
         for key in ('dnd_start', 'dnd_end'):
             if key in data:
                 raw = (data[key] or '').strip()
@@ -592,6 +614,14 @@ def api_alerts_settings(request):
 # ============================================================
 @login_required
 def api_combined_risk(request):
+    """双病种联合风险对外入口：异常统一转 JSON（避免 500 HTML 打崩前端）。"""
+    try:
+        return _combined_risk_impl(request)
+    except Exception as e:
+        return _safe_error('联合风险评估失败，请稍后重试', status=500, exc=e)
+
+
+def _combined_risk_impl(request):
     """双病种联合风险：读取房颤与血糖最近一条记录，输出统一风险等级。"""
     from diagnosis.models import DiagnosisRecord, GlucoseRecord, Alert
 

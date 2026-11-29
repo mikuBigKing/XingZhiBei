@@ -57,6 +57,12 @@ def _cfg(config: Optional[Dict] = None) -> Dict:
     cfg = dict(DEFAULT_CONFIG)
     if config:
         cfg.update({k: v for k, v in config.items() if v is not None})
+    # 曲线点数 / 0..180 分钟是硬契约（37 点、步长 5）：运维把步长改成 7 会让曲线
+    # 停在 175 分钟并破坏 horizons 与 pred_min_eta_min 的语义，非法值回退默认。
+    step = int(cfg["curve_step_min"])
+    if step <= 0 or 180 % step:
+        step = int(DEFAULT_CONFIG["curve_step_min"])
+    cfg["curve_step_min"] = step
     return cfg
 
 
@@ -120,9 +126,12 @@ def predict(model: GlobalModel, pid: str, habit: HabitProfile,
     curve = [[int(t), float(v), float(band)]
              for t, v, band in model.curve(current, anchors,
                                            step_min=int(cfg["curve_step_min"]))]
-    vals = np.array([c[1] for c in curve], dtype=float)
+    # pred_min 只在 t>0 的曲线里取最小值：当前值就是最低点时 eta=0 会生成
+    # 「预计 0 分钟后最低降至 X」这种自相矛盾的原因说明（P2-06）。
+    body = curve[1:] or curve
+    vals = np.array([c[1] for c in body], dtype=float)
     j = int(np.argmin(vals))
-    pred_min, eta_min = float(vals[j]), int(curve[j][0])
+    pred_min, eta_min = float(vals[j]), int(body[j][0])
     pred_max = float(vals.max())
 
     warn, remind = float(cfg["warn_thr"]), float(cfg["remind_thr"])

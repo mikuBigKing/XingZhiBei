@@ -2,7 +2,7 @@
 """血糖 3 小时预测的数据模型（v1.0，2026-11）。
 
 独立成文件是为了让 models.py 保持可读长度；Django 会按模块路径把这里的模型
-归到 diagnosis app，迁移由 manage.py makemigrations 统一生成（0009）。
+归到 diagnosis app，迁移由 manage.py makemigrations 统一生成（0010_glucose_forecast）。
 
 合规红线：本组模型只承载「模型估计值 / 趋势提示 / 建议」，任何字段与界面文案
 都不得表述为「诊断」或「治疗处方」。

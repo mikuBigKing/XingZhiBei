@@ -49,8 +49,11 @@
 
 ## 3. 快速启动
 
-前置：Python 3.12 + `pip install -r requirements.txt`；Node 18+ 且前端已 `npm install`。
+前置：Python 3.12 + `pip install -r requirements.txt`。
 本机实测 Python 为 `D:\python3.12\python.exe`。
+
+> 说明：仓库只提交前端构建产物 `frontend/dist/`（由 nginx 直接托管），**不含** React 源码与 `package.json`；
+> 因此 `npm install` / `npm run dev` / `npm run build` 在只有 dist 的发布包里不可用，需另行恢复 `src/`、`vite.config.*`。
 
 **一键（Windows）**：双击 `start_all.bat`，会分别打开三个窗口（8001 / 8000 / 5173）。
 脚本内置 `GLUCOSE_INPUT_COOLDOWN=0`（关闭 5 分钟录入节流，便于联调）与 `GLUCOSE_ALARM_COOLDOWN=60`。
@@ -180,17 +183,19 @@ python tests/check_models.py
 # 引擎与规则冒烟（不建库）
 python tests/smoke_test.py
 
-# Django 静态检查
-python all/manage.py check
-python all/manage.py makemigrations --check
+# Django 静态检查（仍在 all/ 目录内）
+python manage.py check
+python manage.py makemigrations --check
 
-# 前端生产构建（产物 frontend/dist/）
-cd yc/glucose_prediction_system/frontend && npm run build
+# 前端生产构建（仅当恢复了 frontend 源码后才可用；发布包只有 dist/）
+# cd yc/glucose_prediction_system/frontend && npm run build
 ```
 
 冒烟测试覆盖：服务健康、权重登记校验、跨站写防护、登录限流、单点登录会话互通、Django CSRF、录入/预测/解释的两侧一致性、用户隔离、两侧自助注册（弱口令/重复用户名/权限/会话互通）。测试用临时账号并自动清理，不污染演示数据。
 
-Windows 下 `npm run build` 需要 `lightningcss-win32-x64-msvc` 原生绑定；若 `node_modules` 只有 linux 包，用 `npm pack lightningcss-win32-x64-msvc@1.32.0` 解到 `node_modules/` 即可（本机已处理）。
+> 前端源码不在本仓库的发布包内（只有 `frontend/dist/`）。如需重建 dist，先恢复源码与 `package.json`；
+> Windows 下 `npm run build` 需要 `lightningcss-win32-x64-msvc` 原生绑定，若 `node_modules` 只有 linux 包，
+> 用 `npm pack lightningcss-win32-x64-msvc@1.32.0` 解到 `node_modules/` 即可。
 
 ---
 
@@ -202,7 +207,7 @@ Windows 下 `npm run build` 需要 `lightningcss-win32-x64-msvc` 原生绑定；
 | ~~SHAP~~ | `shap` 已转为必选依赖，走真 TreeExplainer 路径（阶段0） |
 | ~~机构端~~ | 已上线 MVP（阶段4）：机构工作台 / 辖区居民 / 健康档案 / 随访 / 统计报表，按居民授权隔离；Django Admin 仅作运维审计 |
 | 生产部署 | 前端 `dist/` 与 Django 静态资源尚无统一反向代理；未用 gunicorn/whitenoise |
-| 数据 | SQLite 与演示数据不入库（已加 `.gitignore`）；权重已收敛到单一目录并做 SHA-256 校验，但尚无训练→评估→版本发布→回滚的完整流程，也无数据库备份/迁移脚本 |
+| 数据 | SQLite 与演示数据不入库（已加 `.gitignore`）；权重已收敛到单一目录并做 SHA-256 校验，但尚无训练→评估→版本发布→回滚的完整流程；数据库已有 `scripts/backup_db.py`（SQLite 在线备份 / PostgreSQL pg_dump），迁移仍靠 `manage.py migrate` |
 | 工程化 | 已有 unittest 用例（all/tests/，118 个，含 FastAPI TestClient 的 20 条 HTTP 用例与 8 条页面用例，运行方式见 11.9）；无 CI 流水线；前端单包 1.35 MB 未做代码分割 |
 | 文档 | 30 分钟房颤预警已按实现口径补齐（第 11 节）；SHAP、机构端描述与历史文档的差异见第 10 节 |
 
@@ -378,7 +383,7 @@ CGM 上传 ──▶ GlucoseSample(复用旧表, 分钟去重) ──▶ build_g
         ──▶ pred_min / risk_level / 文案 ──▶ 快照(节流 15min) + HIGH 告警(冷却 30min)
 ```
 
-### 12.3 数据表（迁移 `0009_glucose_forecast`）
+### 12.3 数据表（迁移 `0010_glucose_forecast`）
 
 | 表 | 关键字段 | 说明 |
 | --- | --- | --- |
@@ -409,7 +414,7 @@ CGM 上传 ──▶ GlucoseSample(复用旧表, 分钟去重) ──▶ build_g
 ### 12.6 定时任务与配置
 
 ```bash
-cd /srv/manbing/current/all && /srv/manbing/venv/bin/python manage.py run_glucose_forecast --json
+cd /srv/manbing/releases/current/all && /srv/manbing/venv/bin/python manage.py run_glucose_forecast --json
 sudo systemctl enable --now manbing-forecast.timer   # 开机 3 分钟后首次，此后每 5 分钟
 ```
 

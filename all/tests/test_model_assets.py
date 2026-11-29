@@ -40,7 +40,10 @@ class ManifestTests(SimpleTestCase):
         names = {item['file'] for item in report['checked']}
         for name in OPTIONAL_ASSETS:
             self.assertNotIn(name, names)
-        self.assertEqual(model_registry.entry('ecg_quality_rules.json')['size'], 884)
+        # 不再写死体积：清单登记值必须等于文件实际体积（真实哈希由
+        # test_all_registered_assets_pass_including_optional 与 check_models.py 卡口校验）
+        rules_size = (model_registry.MODELS_DIR / 'ecg_quality_rules.json').stat().st_size
+        self.assertEqual(model_registry.entry('ecg_quality_rules.json')['size'], rules_size)
 
     def test_optional_asset_corruption_is_detected(self):
         # 临时目录 + 空文件模拟可选资产被截断：大小不符必须报错
@@ -80,8 +83,10 @@ class AssetLoadTests(SimpleTestCase):
 
 class CheckScriptTests(SimpleTestCase):
     def _run(self, script):
+        # 固定 UTF-8 解码：子进程输出含中文，Windows 默认 GBK 会把断言消息变成 None
         return subprocess.run([sys.executable, str(ALL_DIR / 'tests' / script)],
                               cwd=str(ALL_DIR), capture_output=True, text=True,
+                              encoding='utf-8', errors='replace',
                               timeout=180)
 
     def test_check_models_script_passes(self):

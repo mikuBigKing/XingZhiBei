@@ -66,7 +66,10 @@ def build_grid(df: pd.DataFrame,
         return []
     g = df.set_index("ts")["glucose"].astype(float)
     g = g.resample(GRID).mean()
-    limit_steps = max(1, int(max_interp_min // STEP_MIN))
+    # 允许容忍的缺口由 max_gap_min 决定；max_interp_min 只是单次插值步数下限。
+    # 原实现只用 max_interp_min，导致 31–59 分钟丢点被切段（文档承诺 60 分钟才切）。
+    tol_min = max(int(max_interp_min), int(max_gap_min))
+    limit_steps = max(1, int(tol_min // STEP_MIN))
     g = g.interpolate(method="time", limit=limit_steps, limit_area="inside")
 
     idx = g.index
@@ -75,7 +78,8 @@ def build_grid(df: pd.DataFrame,
     n = len(arr)
     i = 0
     sid = 0
-    min_len = int(min_segment_hours * 60 / STEP_MIN)
+    # predict 需要 MIN_HISTORY_STEPS+1 个点（120 分钟=25 点），段短于此值白算一遍
+    min_len = int(min_segment_hours * 60 / STEP_MIN) + 1
     while i < n:
         while i < n and not np.isfinite(arr[i]):
             i += 1

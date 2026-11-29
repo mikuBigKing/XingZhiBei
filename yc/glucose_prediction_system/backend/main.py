@@ -474,13 +474,18 @@ import glucose_forecast_core as gfc  # noqa: E402  （血糖 3 小时预测业�
 from ecg import signal as ecg_signal  # noqa: E402
 
 
-def _device_or_session_user(request: Request):
+def _device_or_session_user(request: Request, scope: str = "ecg:upload"):
+    """设备令牌或登录会话二选一。
+
+    scope 必须按用途显式指定：心电上传是 ecg:upload，CGM 数据上传是
+    glucose:upload；用错 scope 的令牌一律 401（P2-04）。
+    """
     token = request.headers.get("x-device-token")
     if token:
-        user = risk_core.resolve_device_token(token, required_scope="ecg:upload")
+        user = risk_core.resolve_device_token(token, required_scope=scope)
         if user is None:
             raise HTTPException(status_code=401,
-                                detail="设备令牌无效、已吊销、已过期或缺少 ecg:upload 权限")
+                                detail=f"设备令牌无效、已吊销、已过期或缺少 {scope} 权限")
         return user
     return require_user(request)
 
@@ -508,6 +513,33 @@ def _parse_sampled_at(raw):
     if value < now - timedelta(days=7):
         raise HTTPException(status_code=400, detail="sampled_at 不能早于 7 天前")
     return value
+
+
+def _parse_sample_ts(raw):
+    """解析血糖样本时间戳：epoch 秒/毫秒（数值）或带时区的 ISO 8601 字符串。
+
+    naive ISO 一律 400：下游 risk_engine 用 .timestamp() 解释，会按进程本地时区
+    换算，导致整条时间轴偏移且不报错（P1-04）。数值 > 1e11 视为毫秒。
+    """
+    if isinstance(raw, bool):
+        raise HTTPException(status_code=400, detail="samples.t 不是合法时间")
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+        if not math.isfinite(value):
+            raise HTTPException(status_code=400, detail="samples.t 不是合法时间")
+        return value / 1000.0 if abs(value) > 1e11 else value
+    text = str(raw).strip()
+    from django.utils import timezone as dj_timezone
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=400, detail="samples.t 必须是 epoch 秒或 ISO 8601 时间")
+    if dj_timezone.is_naive(parsed):
+        raise HTTPException(
+            status_code=400,
+            detail="samples.t 必须带时区偏移（例如 2026-11-29T08:00:00+08:00）")
+    return parsed.timestamp()
 
 
 # 幅值单位白名单（契约：mV / uV / V）；同时接受大小写与 µ 变体，统一成
@@ -665,7 +697,8 @@ def risk_assess(data: RiskAssessInput, request: Request):
     _reset_db_connections()
     unit = _normalize_unit(data.unit, _GLUCOSE_UNIT_ALIASES, "血糖")
     samples = None
-    if data.samples:
+    # 显式空数组表示「本次没有数据」，不能退回数据库窗口（P2-05）
+    if data.samples is not None:
         now_ts = time.time()
         samples = []
         step = 300.0
@@ -677,7 +710,8 @@ def risk_assess(data: RiskAssessInput, request: Request):
                 )
             if unit == "mg/dL":
                 value = value / 18.0
-            ts = item.t if item.t is not None else now_ts - (len(data.samples) - 1 - i) * step
+            ts = (now_ts - (len(data.samples) - 1 - i) * step
+                  if item.t is None else _parse_sample_ts(item.t))
             samples.append((ts, value))
     # persist 必须原样透传：persist=False 时 risk_core.grade 只做纯计算（B7）。
     result = risk_core.assess_risk(
@@ -847,7 +881,7 @@ def org_risk_board(request: Request):
 class GlucoseSeriesInput(BaseModel):
     """CGM 批量上传：时间用 ISO 8601；value 单位由 unit 指定（默认 mg/dL）。"""
 
-    samples: list[dict]
+    samples: list[dict] = Field(default_factory=list, max_length=MAX_BATCH_SAMPLES)
     unit: str = Field(default="mg/dL", max_length=12)
     source: str = Field(default="cgm", max_length=16)
     device_id: str = Field(default="", max_length=64)
@@ -858,7 +892,9 @@ def glucose_forecast(request: Request):
     """现算未来 3 小时曲线（不落库、不产生预警），供页面轮询与冷启动展示。"""
     user = require_user(request)
     _reset_db_connections()
-    return gfc.forecast(user, persist=False)
+    result = gfc.forecast(user, persist=False)
+    result.setdefault("disclaimer", DISCLAIMER)
+    return result
 
 
 @app.post("/glucose/forecast/run")
@@ -867,9 +903,9 @@ def glucose_forecast_run(request: Request):
     user = require_user(request)
     _reset_db_connections()
     result = gfc.forecast(user, persist=True)
-    if result.get("status") != "success":
-        return JSONResponse(status_code=200, content=result)
-    return {"status": "success", **result}
+    result.setdefault("disclaimer", DISCLAIMER)
+    # 预测不可用（数据不足等）是业务结果，HTTP 仍 200，由前端按 status 展示
+    return JSONResponse(status_code=200, content=result)
 
 
 @app.get("/glucose/forecast/history")
@@ -878,7 +914,7 @@ def glucose_forecast_history(request: Request, hours: int = 24):
     _reset_db_connections()
     hours = max(1, min(hours, 24 * 30))
     return {"status": "success", "hours": hours,
-            "points": gfc.history(user, hours=hours)}
+            "points": gfc.history(user, hours=hours), "disclaimer": DISCLAIMER}
 
 
 @app.get("/glucose/forecast/config")
@@ -889,22 +925,25 @@ def glucose_forecast_config(request: Request):
     cfg = dict(gfc.get_config())
     cfg.pop("alert_cooldown_sec", None)
     return {"status": "success", "config": cfg,
-            "model": gfc.model_status(), "habit": gfc.habit_summary(user)}
+            "model": gfc.model_status(), "habit": gfc.habit_summary(user),
+            "disclaimer": DISCLAIMER}
 
 
 @app.get("/glucose/habit")
 def glucose_habit(request: Request):
     user = require_user(request)
     _reset_db_connections()
-    return gfc.habit_summary(user)
+    result = gfc.habit_summary(user)
+    result.setdefault("disclaimer", DISCLAIMER)
+    return result
 
 
 @app.post("/glucose/series")
 def glucose_series(data: GlucoseSeriesInput, request: Request):
     """CGM 批量上传（5 分钟一条也算批量）；支持 X-Device-Token 免交互直传。"""
-    user = _device_or_session_user(request)
+    user = _device_or_session_user(request, scope="glucose:upload")
     _reset_db_connections()
-    unit = (data.unit or "mg/dL").lower()
+    unit = _normalize_unit(data.unit, _GLUCOSE_UNIT_ALIASES, "血糖")
     rows = []
     for index, item in enumerate(data.samples or []):
         if not isinstance(item, dict) or "value" not in item:
@@ -913,10 +952,14 @@ def glucose_series(data: GlucoseSeriesInput, request: Request):
             value = float(item["value"])
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail=f"第 {index} 行 value 不是数字")
-        if unit in ("mmol/l", "mmoll", "mmol"):
-            value = value * 18.0
+        if not math.isfinite(value):
+            raise HTTPException(
+                status_code=400, detail=f"第 {index} 行 value 不是有限数值")
+        if unit == "mmol/L":
+            value = value * 18.0        # 统一成 mg/dL 交给预测层
         rows.append((item.get("t") or item.get("time"), value))
     result = gfc.ingest_series(user, rows, source=data.source, device_id=data.device_id)
+    result.setdefault("disclaimer", DISCLAIMER)
     status_code = 200 if result.get("status") == "success" else 400
     return JSONResponse(status_code=status_code, content=result)
 

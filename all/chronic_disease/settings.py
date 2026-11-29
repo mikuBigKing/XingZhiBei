@@ -71,7 +71,7 @@ SESSION_COOKIE_SAMESITE = 'Lax'
 CSRF_COOKIE_HTTPONLY = False   # 前端 JS 需要读取 csrftoken 并放进 X-CSRFToken 头
 
 # 文件上传大小限制：防止超大文件耗尽内存（房颤信号文件一般 < 1MB）
-DATA_UPLOAD_MAX_MEMORY_SIZE = 5 * 1024 * 1024   # 5MB
+DATA_UPLOAD_MAX_MEMORY_SIZE = 12 * 1024 * 1024  # 12MB，与 nginx client_max_body_size 对齐
 FILE_UPLOAD_MAX_MEMORY_SIZE = 5 * 1024 * 1024   # 5MB 以上写入临时文件而非内存
 DATA_UPLOAD_MAX_NUMBER_FIELDS = 1000
 
@@ -175,7 +175,7 @@ STATICFILES_DIRS = [
     BASE_DIR / 'static',
 ]
 
-MEDIA_URL = 'media/'
+MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 
 # 预警邮件：默认 console backend（开发环境打印到服务日志）；
@@ -194,8 +194,14 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # 推理设备由 core.views / health_core 按 torch.cuda.is_available() 自行判断，
 # 这里不再写死 DEVICE（settings 中的同名变量不会被任何模块读取）。
 
+# 换域名/端口时必须同步改这里，否则所有写请求 (POST/PUT/DELETE) 被 CSRF 403。
+# 可用 DJANGO_CSRF_TRUSTED_ORIGINS 覆盖（逗号分隔，需带 scheme，例如 https://example.com:8443）。
 CSRF_TRUSTED_ORIGINS = [
-    'https://8.137.207.209:8443',
+    origin.strip()
+    for origin in os.environ.get(
+        'DJANGO_CSRF_TRUSTED_ORIGINS', 'https://8.137.207.209:8443'
+    ).split(',')
+    if origin.strip()
 ]
 
 # 风险中心页面调用 FastAPI 的 /api 接口：

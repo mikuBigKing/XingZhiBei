@@ -1,3 +1,10 @@
+# 部署前必读：本文件用到 limit_req zone=api_rate，必须在 http{} 里先定义，
+# 否则 nginx -t 报 unknown limit_req_zone。
+# - 服务器 /etc/nginx/nginx.conf 第 56 行已定义时：不要再重复定义（同名 zone 会报 duplicate）。
+# - 新装主机：把同目录的 limit-req-zone.conf include 进 http{} 即可：
+#     include /etc/nginx/conf.d/limit-req-zone.conf;
+# 定义内容：limit_req_zone $binary_remote_addr zone=api_rate:10m rate=10r/s;
+#
 upstream django_app { server 127.0.0.1:8001; }
 upstream glucose_api { server 127.0.0.1:8000; }
 
@@ -10,7 +17,7 @@ server {
     ssl_certificate_key /etc/nginx/ssl/manbing.key;
     ssl_protocols       TLSv1.2 TLSv1.3;
 
-    client_max_body_size 6m;
+    client_max_body_size 12m;
 
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options DENY always;
@@ -22,6 +29,10 @@ server {
         try_files $uri =404;
         # 文件名带 hash，可长缓存；只用一条 Cache-Control（expires 会再发一条重复头）
         add_header Cache-Control "public, max-age=31536000, immutable";
+        # location 内一旦出现 add_header，server 级 add_header 不再继承，必须显式重复
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+        add_header Referrer-Policy no-referrer always;
         access_log off;
     }
 
@@ -61,13 +72,51 @@ server {
         proxy_pass http://glucose_api/health;
     }
 
+    # 旧 Django 业务 JSON 接口：服务端模板（af_detection/alerts/glucose_monitoring 等）
+    # 与旧 React 都直接请求 /api/... 原样路径，必须保留 /api 前缀转给 Django。
+    # 注意：proxy_pass 不能带尾斜杠，否则会把 /api 剥掉导致 Django 404。
+    location = /api/org/overview/ {
+        proxy_pass http://django_app;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
+    # 旧 Django：/api/af/* /api/alerts/* /api/combined/* /api/feedback/* /api/records/*
+    # 正则 location 按出现顺序优先于后面的 /api/ 前缀 location，故必须放在
+    # 「location ~ ^/api/(ecg|risk|recheck|org)/」之前。
+    location ~ ^/api/(af|alerts|combined|feedback|records)/ {
+        proxy_pass http://django_app;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
+    # 旧 Django：/api/glucose/{input,predict,explain,save,history,clear}/
+    # 新增线 /api/glucose/forecast*、/api/glucose/habit、/api/glucose/series
+    # 不在此列，仍落到 /api/ 前缀 location 剥前缀后转 FastAPI。
+    location ~ ^/api/glucose/(input|predict|explain|save|history|clear)/ {
+        proxy_pass http://django_app;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
     # 30 分钟房颤/复核接口：FastAPI 路由自带 /api 前缀，必须保留完整 URI。
     # 注意不能写成 proxy_pass http://glucose_api/;（尾斜杠会剥掉 /api，上游收到 /risk/current 而 404）。
     location ~ ^/api/(ecg|risk|recheck|org)/ {
         limit_req zone=api_rate burst=20 nodelay;
         proxy_pass http://glucose_api;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -80,7 +129,7 @@ server {
         limit_req zone=api_rate burst=20 nodelay;
         proxy_pass http://glucose_api/;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -91,7 +140,7 @@ server {
     location /django/ {
         proxy_pass http://django_app/;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -101,7 +150,7 @@ server {
     location / {
         proxy_pass http://django_app;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;

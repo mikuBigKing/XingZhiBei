@@ -27,6 +27,7 @@ urlpatterns = [
     path('org/stats/', _stub, name='org_stats'),
     path('af/', _stub, name='af_detection'),
     path('glucose/', _stub, name='glucose_monitoring'),
+    path('glucose/forecast/', _stub, name='glucose_forecast'),
     path('records/', _stub, name='my_records'),
     path('alerts/', _stub, name='alerts'),
     path('login/', _stub, name='login'),
