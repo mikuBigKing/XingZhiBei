@@ -17,19 +17,23 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 try:  # numpy 在 requirements.txt 中是必选依赖，这里仍保留纯 Python 兜底
     import numpy as np
 except Exception:  # pragma: no cover - 仅在依赖损坏时触发
     np = None
 
-ALGORITHM_VERSION = 'ecg-pipeline-2026.11-v1'
+ALGORITHM_VERSION = 'ecg-pipeline-2026.12-v1'
 MODEL_INPUT_LENGTH = 600          # 与 all/af_model.py 的 600 点输入保持一致
 STORAGE_SAMPLE_RATE = 250         # 文档建议：入库前降到 250 Hz
 MORPH_DIMS = 32
+DEFAULT_DNN_ESCALATE_THRESHOLD = 0.80  # 外部 DNN 概率达到此值才允许把 normal 升级
 
 DEFAULT_RULES = {
     'schema_version': 1,
@@ -731,8 +735,13 @@ def analyze(samples, sample_rate, unit='mV', duration_s=None, baseline=None,
             rules=None, rules_source='builtin'):
     """执行完整管线，返回可直接入库/回传的结构化结果。
 
-    结果里的 model_status 恒为 'screening_rule_based'：规则筛查不是训练过的
-    房颤分类器，接口与界面据此措辞，不得对外称「房颤预测」。
+    model_status 有两种取值：
+    - 'screening_rule_based'：只有规则筛查（RR 变异 + 形态 + 基线比对）；
+    - 'screening_rule_based+dnn'：规则筛查 + 外部预训练 SiamAF 分类模型。
+
+    规则筛查本身不是训练过的房颤分类器，接口与界面不得称「房颤预测」。
+    SiamAF 权重是外部预训练、未在本系统设备与人群上校准的，因此只允许它做
+    安全升级（normal -> inconclusive），不直接判疑似、也不把疑似降级。
     """
     rules = rules or DEFAULT_RULES
     validated = validate(samples, sample_rate, unit=unit, duration_s=duration_s, rules=rules)
@@ -752,6 +761,8 @@ def analyze(samples, sample_rate, unit='mV', duration_s=None, baseline=None,
         'baseline_comparison': None,
         'message': quality['message'],
         'model_status': 'screening_rule_based',
+        'dnn': None,
+        'escalated_by_dnn': False,
         # 校验阶段的插值等提示必须透传，否则调用方看不到数据被修补过
         'warnings': list(validated.get('warnings') or []),
         # 即便被拒也保留重采样波形：质量复核、算法升级后重算、与基线对比都要用；
@@ -800,23 +811,45 @@ def analyze(samples, sample_rate, unit='mV', duration_s=None, baseline=None,
     if conclusion == 'normal' and comparison.get('conclusion') == 'changed':
         conclusion = 'inconclusive'
 
+    # 第二条证据：外部预训练的 SiamAF 分类模型（未在本系统设备/人群校准）。
+    # 只允许安全升级：规则判 normal 而模型高度怀疑时升级为 inconclusive；
+    # 不用模型直接判疑似房颤，也不用模型把 suspected_af 降级。
+    dnn = _run_dnn(filtered, fs)
+    dnn_ok = bool(dnn and dnn.get('status') == 'ok')
+    escalated = False
+    if (dnn_ok and conclusion == 'normal'
+            and dnn.get('probability') is not None
+            and dnn['probability'] >= dnn.get('escalate_threshold',
+                                              DEFAULT_DNN_ESCALATE_THRESHOLD)):
+        conclusion = 'inconclusive'
+        escalated = True
+
+    message = {
+        'normal': '未见明显节律异常（筛查结果，不能替代医生判读）',
+        'inconclusive': '节律特征不典型，建议按提示复核或就医',
+        'suspected_af': '检测到节律不规整（疑似），请尽快由医生判读',
+    }[conclusion]
+    if escalated:
+        message = ('规则筛查未见明显节律异常，但心电分类模型给出较高房颤概率'
+                   '（筛查提示），建议尽快复核或由医生判读')
+
     result.update({
         'status': 'analyzed',
         'conclusion': conclusion,
         'af_probability': prob,
         'confidence': round(0.55 + 0.4 * min(1.0, stats['count'] / 20.0), 3),
+        'model_status': 'screening_rule_based+dnn' if dnn_ok else 'screening_rule_based',
+        'dnn': dnn,
+        'escalated_by_dnn': escalated,
         'metrics': {
             'r_peaks': len(peaks),
             'hrv': stats,
             'rhythm_screen': screen,
             'morphology_dims': len(morph) if morph else 0,
+            'dnn': dnn,
         },
         'baseline_comparison': comparison,
-        'message': {
-            'normal': '未见明显节律异常（筛查结果，不能替代医生判读）',
-            'inconclusive': '节律特征不典型，建议按提示复核或就医',
-            'suspected_af': '检测到节律不规整（疑似），请尽快由医生判读',
-        }[conclusion],
+        'message': message,
         'storage': {
             'sample_rate': STORAGE_SAMPLE_RATE,
             'waveform': [round(v, 4) for v in resample(filtered, fs, STORAGE_SAMPLE_RATE)],
@@ -825,3 +858,14 @@ def analyze(samples, sample_rate, unit='mV', duration_s=None, baseline=None,
         },
     })
     return result
+
+
+def _run_dnn(filtered, sample_rate):
+    """调用 SiamAF 分类模型；任何失败都降级为 model_unavailable，不影响规则筛查。"""
+    try:
+        from . import siamaf
+        return siamaf.predict(filtered, sample_rate)
+    except Exception as exc:  # pragma: no cover - 权重/依赖损坏时的兜底
+        logger.warning('SiamAF 分类模型调用失败，仅返回规则筛查结果: %s', exc)
+        return {'status': 'model_unavailable', 'probability': None,
+                'message': f'{type(exc).__name__}: {exc}'}

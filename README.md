@@ -30,7 +30,7 @@
 - **共享主干** `all/health_core.py`：特征工程、风险分级、干预建议、落库、告警冷却、登录限流、可解释性。Django 与 FastAPI 都只调用它，不再各自实现一套。
 - **共享数据**：`GlucoseSample`（输入序列）/ `GlucoseRecord`（血糖档案）/ `DiagnosisRecord`（房颤档案）/ `LoginAttempt`（登录审计）。所有状态来自数据库，服务重启、多进程、换设备结果一致。
 - **共享会话**：FastAPI 签发 Django 兼容的 `sessionid` cookie，在 5173 登录后打开 8001 也是同一用户。
-- **房颤模型**只在 Django 侧加载（`all/models/dnn_model_seed_{42,53,71}.pth`，3 模型集成，600 点信号）。
+- **房颤模型**：旧链路只在 Django 侧加载（`all/models/dnn_model_seed_{42,53,71}.pth`，3 模型集成，600 点信号，演示权重）；风险中心的心电管线 `all/ecg/signal.py` 另接外部预训练 **SiamAF（Res34SimSiam）** 单源模型（`all/models/af_siamaf_final.pt`，2400 点 / 最长 30s，可选资产），只做「规则判正常但模型概率高」的安全升级，不单独下结论。
 
 ---
 
@@ -161,7 +161,7 @@ Django `settings.py` 与共享主干 `health_core.py` 都会读取它。
 - **血糖模型口径**：6 点窗口 / 17 维特征 / XGBClassifier + XGBRegressor，权重为 `all/models/classifier.pkl` + `regressor.pkl`。重训用 `backend/train.py`（产物默认写回 `all/models/`）。
 - **实验线**：`backend/text.py` + `features.py` 是 18 点窗口 / 43 维的单模型实验，产物 `xgb_model_experimental.pkl` **不会被线上加载**；`config.py` / `model.py` / `alarm.py` 同属实验线，请勿在服务进程中导入。
 - **可解释性**：`explain_glucose` 装了 `shap` 时用 TreeExplainer 输出 SHAP 值；未安装时降级为局部扰动敏感度（**不是严格 SHAP，数值不可跨特征相加**）。响应中的 `method` / `method_note` 明确标注口径。`shap` 已列入必选依赖，正常环境均走真 SHAP 路径。
-- **权重登记**：`all/models/` 是唯一权重目录，`all/models/manifest.json` 登记 8 个文件的 SHA-256、大小、口径与训练来源。服务启动前由 `all/model_registry.py` 校验；哈希不符、维度不符（17 维）或房颤 `state_dict` 键不匹配都会**拒绝加载并返回明确错误**，不再用 `strict=False` + 裸 except 静默降级。`yc/glucose_prediction_system/models/` 的三份重复副本已删除（哈希与主干完全一致且无引用）。换权重后运行 `cd all && python tests/check_models.py`：脚本逐项比对 sha256 与体积并列出需更新条目（manifest 需手工同步）。`/health` 只返回 `model_ready` 布尔值，详细错误写服务日志。
+- **权重登记**：`all/models/` 是唯一权重目录，`all/models/manifest.json` 登记 16 个文件的 SHA-256、大小、口径与训练来源。服务启动前由 `all/model_registry.py` 校验；哈希不符、维度不符（17 维）或房颤 `state_dict` 键不匹配都会**拒绝加载并返回明确错误**，不再用 `strict=False` + 裸 except 静默降级。`yc/glucose_prediction_system/models/` 的三份重复副本已删除（哈希与主干完全一致且无引用）。其中 `af_siamaf_final.pt`（角色 `af_dnn_siamaf`）登记为**可选**资产：缺失只降级为纯规则筛查，不阻塞启动；`xgb_model.pkl` 属实验线，同样可选。换权重后运行 `cd all && python tests/check_models.py`：脚本逐项比对 sha256 与体积并列出需更新条目（manifest 需手工同步）。`/health` 只返回 `model_ready` 布尔值，详细错误写服务日志。
 
 ---
 
@@ -238,6 +238,7 @@ python manage.py makemigrations --check
 上传波形 ──▶ 校验(采样率/量纲/时长/导联) ──▶ 质量门控(电极脱落/平线/饱和/基线漂移)
         ──▶ 50Hz 陷波 + 0.5–40Hz 带通 + 中值滤波 ──▶ R 峰 / RR / HRV
         ──▶ 节律筛查(规则) ──▶ 个人基线比对(RR 变异 + 形态模板)
+        ──▶ 分类模型(SiamAF，可选，仅安全升级) ──▶ 结论(model_status 标注)
         ──▶ p30(16 维 logistic) ──▶ 三级规则 + 迟滞 ──▶ 复核任务 / 告警
 ```
 
@@ -266,6 +267,7 @@ python manage.py makemigrations --check
 |---|---|---|
 | POST | `/api/ecg/upload` | 上传波形 + 元数据，同步质量门控，返回记录号与结论；支持 `X-Device-Token` |
 | POST | `/api/ecg/{id}/analyze` | 重跑分析（仅本人） |
+| GET | `/api/ecg/latest` | 最近一条心电记录（首页「最近心电」用；无记录返回 `record: null`） |
 | GET | `/api/ecg/{id}` / `/api/ecg/{id}/waveform` | 记录详情 / 解密波形 |
 | POST | `/api/ecg/{id}/baseline` | 把一个高质量且判正常的记录设为基线 |
 | POST | `/api/risk/assess` | 提交血糖批次（或读库内样本）→ p30 + 等级 |
@@ -285,9 +287,18 @@ python manage.py makemigrations --check
   权重是临床先验注入（心电不规整、近期事件、血糖波动、TIR、CHA2DS2-VA 等 16 维），
   **不是真实配对标签训练出来的**，概率只能用于分层与提醒，不能对外宣称准确率。
   接入真实数据后按「训练 → AUROC/AUPRC/校准/每用户每天误报 → manifest 登记 → 灰度」替换。
-- 心电筛查同样不是 DNN 推理：`all/ecg/signal.py` 的 `rhythm_screen` 是 RR 不规整规则
+- 心电筛查主体仍是规则：`all/ecg/signal.py` 的 `rhythm_screen` 是 RR 不规整规则
   （`method=rr-irregularity-v1`）。旧的 `SimpleDNNModel` 三 seed 集成权重仍是 `synthetic-v1`
   演示数据训练，新链路**不调用**它，避免把演示概率当成筛查依据。
+- 新增的可选分类模型 **SiamAF**（论文 arXiv:2310.09203，上游 `chengstark/SiamAF` @`c05be9e`，MIT，
+  Copyright (c) 2024 Zhicheng Guo；权重 `all/models/af_siamaf_final.pt`，10.9MB，单导联 ECG）：
+  在规则结论之后以 2400 点（约 30s）输入推理，输出房颤概率，写入 `dnn` 字段。
+  **升级策略是单向的**：仅当规则结论为 `normal` 且模型概率 ≥ `escalate_threshold`（默认 0.80）时
+  把结论提升为 `inconclusive`（`escalated_by_dnn=true`），绝不把 `suspected_af` 降级、也绝不直接判房颤。
+  `model_status` 因此有两种取值：`screening_rule_based`（权重缺失/推理失败）与
+  `screening_rule_based+dnn`（已叠加模型）；算法版本升为 `ecg-pipeline-2026.12-v1`。
+  该模型是院内床旁数据的外部预训练权重，**未做跨域校准**，跨设备/跨人群概率不可当真值使用，
+  仅作筛查提示；替换或升级权重须同步 `manifest.json` 并在 `all/tests/test_ecg_siamaf.py` 校验。
 
 ### 11.6 分级、迟滞与复核节奏
 

@@ -630,6 +630,22 @@ def ecg_analyze(record_id: int, request: Request):
     return JSONResponse(status_code=200 if result.get("record") else 400, content=result)
 
 
+@app.get("/api/ecg/latest")
+def ecg_latest(request: Request):
+    """最近一条心电记录（P1-4：首页/看板不再依赖 localStorage 猜最近记录）。
+
+    必须声明在 /api/ecg/{record_id} 之前，否则 "latest" 会被当成 record_id 解析。
+    无记录时返回 record=null（200），前端按空态渲染，不用 404 当业务信号。
+    """
+    user = require_user(request)
+    _reset_db_connections()
+    record = risk_core.last_ecg_record(user)
+    return {"status": "success",
+            "record": (risk_core.ecg_record_dict(record, include_metrics=False)
+                       if record is not None else None),
+            "disclaimer": DISCLAIMER}
+
+
 @app.get("/api/ecg/{record_id}")
 def ecg_detail(record_id: int, request: Request):
     user = require_user(request)

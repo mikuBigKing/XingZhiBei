@@ -115,7 +115,13 @@ class PipelineTests(unittest.TestCase):
         self.assertLess(result['metrics']['hrv']['rr_cv'], 0.10)
         self.assertGreaterEqual(len(result['storage']['model_input']), ecg_signal.MODEL_INPUT_LENGTH)
         self.assertEqual(len(result['storage']['morphology']), 32)
-        self.assertEqual(result['model_status'], 'screening_rule_based')
+        # 规则结论仍是 normal；model_status 取决于外部 SiamAF 权重是否可用
+        # （torch/权重缺失时降级为纯规则），两种取值都合法，见 test_ecg_siamaf.py
+        self.assertIn(result['model_status'],
+                      ('screening_rule_based', 'screening_rule_based+dnn'))
+        if result['model_status'] == 'screening_rule_based+dnn':
+            self.assertEqual(result['dnn']['status'], 'ok')
+            self.assertFalse(result['escalated_by_dnn'])
 
     def test_irregular_rhythm_is_suspected(self):
         result = self._analyze(ecg_samples(irregular_rr()))

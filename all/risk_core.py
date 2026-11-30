@@ -679,6 +679,7 @@ def ingest_ecg(user, samples, sample_rate, unit='mV', device_id='', sampled_at=N
             'sample_rate': float(sample_rate or 0), 'duration_s': float(duration_s or 0),
             'af_probability': None, 'confidence': None, 'metrics': {},
             'algorithm_version': ecg_signal.ALGORITHM_VERSION, 'storage': {},
+            'dnn': None, 'escalated_by_dnn': False,
         }
 
     quality = result.get('quality') or {}
@@ -705,6 +706,7 @@ def ingest_ecg(user, samples, sample_rate, unit='mV', device_id='', sampled_at=N
                      'morphology': storage.get('morphology') or [],
                      'quality_metrics': quality.get('metrics') or {},
                      'baseline_comparison': result.get('baseline_comparison') or {},
+                     'dnn': result.get('dnn'),
                      'message': result.get('message', '')},
             is_demo=(source == 'demo'), notes=(notes or '')[:200],
         )
@@ -723,6 +725,8 @@ def ingest_ecg(user, samples, sample_rate, unit='mV', device_id='', sampled_at=N
             'hv': hrv,
             'baseline_comparison': result.get('baseline_comparison'),
             'model_status': result.get('model_status', 'screening_rule_based'),
+            'dnn': result.get('dnn'),
+            'escalated_by_dnn': bool(result.get('escalated_by_dnn')),
             'algorithm_version': record.algorithm_version,
             'disclaimer': '筛查提示，不构成诊断；疑似需由医生判读',
         }
@@ -931,6 +935,7 @@ def ecg_record_dict(record, include_metrics=False):
         'af_probability': record.af_probability, 'confidence': record.confidence,
         'heart_rate': record.heart_rate,
         'algorithm_version': record.algorithm_version,
+        'dnn': (record.metrics or {}).get('dnn'),
         'is_demo': record.is_demo, 'received_at': record.received_at.isoformat(),
     }
     if include_metrics:
@@ -977,6 +982,7 @@ def reanalyze_record(user, record):
         'morphology': storage.get('morphology') or [],
         'quality_metrics': quality.get('metrics') or {},
         'baseline_comparison': result.get('baseline_comparison') or {},
+        'dnn': result.get('dnn'),
         'message': result.get('message', ''),
     })
     record.status = result.get('status', 'rejected')
@@ -994,6 +1000,8 @@ def reanalyze_record(user, record):
         'record': ecg_record_dict(record, include_metrics=True),
         'message': result.get('message', ''),
         'model_status': result.get('model_status', 'screening_rule_based'),
+        'dnn': result.get('dnn'),
+        'escalated_by_dnn': bool(result.get('escalated_by_dnn')),
         'disclaimer': '筛查提示，不构成诊断；疑似需由医生判读',
     }
 

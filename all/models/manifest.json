@@ -210,6 +210,20 @@
       "required": true,
       "version": 1,
       "trained_at": null
+    },
+    {
+      "file": "af_siamaf_final.pt",
+      "sha256": "a141b91cf5a5ef8eb4a2a6142273852ee2810a36e6fba1642a4836b3402176be",
+      "size": 10915597,
+      "role": "af_dnn_siamaf",
+      "spec": "SiamAF Res34SimSiam 单导联心电 2 分类（2400 点、min-max 归一）；外部预训练权重，只作规则筛查的升级证据（normal -> inconclusive），不直接判疑似、不降级",
+      "trainer": "外部预训练：github.com/chengstark/SiamAF @c05be9e（arXiv:2310.09203，MIT License，Copyright (c) 2024 Zhicheng Guo）",
+      "loaded_by": [
+        "all/ecg/siamaf.py"
+      ],
+      "required": false,
+      "version": 1,
+      "trained_at": null
     }
   ],
   "removed_duplicates": [
@@ -219,6 +233,15 @@
     }
   ],
   "changelog": [
+    {
+      "date": "2026-11-30",
+      "file": "af_siamaf_final.pt",
+      "from_version": null,
+      "to_version": 1,
+      "reason": "接入外部预训练单导联心电分类模型（SiamAF，MIT）作为规则筛查的第二条证据；只在规则判 normal 且概率 >= 0.80 时升级为 inconclusive，不直接判疑似、不降级",
+      "backup": null,
+      "operator": "开发会话 2026-11-30"
+    },
     {
       "date": "2026-11-29",
       "file": "risk30_logistic.json, ecg_quality_rules.json",

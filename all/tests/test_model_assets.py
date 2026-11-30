@@ -16,7 +16,7 @@ from ecg import risk as risk_engine
 
 ALL_DIR = Path(__file__).resolve().parents[1]
 
-OPTIONAL_ASSETS = ('xgb_model.pkl', 'ecg_quality_rules.json')
+OPTIONAL_ASSETS = ('xgb_model.pkl', 'ecg_quality_rules.json', 'af_siamaf_final.pt')
 
 
 class ManifestTests(SimpleTestCase):

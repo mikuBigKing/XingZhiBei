@@ -6,7 +6,7 @@ from django.conf import settings
 from django.db import transaction
 from django.http import JsonResponse
 from django.views.decorators.csrf import ensure_csrf_cookie
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_http_methods, require_POST
 import json
 import logging
 import math
@@ -572,10 +572,23 @@ def api_alerts_read(request):
 
 
 @login_required
+@require_http_methods(['GET', 'POST'])
 def api_alerts_settings(request):
-    """预警触达设置：邮件开关 + 免打扰时段（HH:MM，留空为不启用）。"""
-    if request.method != 'POST':
-        return JsonResponse({'error': 'POST required'}, status=405)
+    """预警触达设置：邮件开关 + 免打扰时段（HH:MM，留空为不启用）。
+
+    GET 读当前设置、POST 保存；两者返回同一形状，前端表单首屏可直接回填（P1-3）。
+    """
+    if request.method == 'GET':
+        try:
+            from diagnosis.models import AlertSettings
+            settings, _ = AlertSettings.objects.get_or_create(user=request.user)
+            return JsonResponse({'status': 'success', 'settings': {
+                'email_enabled': settings.email_enabled,
+                'dnd_start': settings.dnd_start.strftime('%H:%M') if settings.dnd_start else '',
+                'dnd_end': settings.dnd_end.strftime('%H:%M') if settings.dnd_end else '',
+            }})
+        except Exception as e:
+            return _safe_error('读取设置失败，请稍后重试', status=400, exc=e)
     try:
         from diagnosis.models import AlertSettings
         data = json.loads(request.body)
