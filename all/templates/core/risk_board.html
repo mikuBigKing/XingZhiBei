@@ -6,7 +6,7 @@
 <div class="container py-4">
     <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
         <h2 class="mb-0"><i class="bi bi-people"></i> 机构风险看板
-            <small class="text-muted fs-6">{{ board.org }}{% if board.count %} · 授权居民 {{ board.count }} 人{% endif %}</small>
+            <small class="text-muted fs-6">{{ board.org }}{% if board.total %} · 授权居民 {{ board.total }} 人{% if board.count < board.total %}（本页 {{ board.count }} 人）{% endif %}{% endif %}</small>
         </h2>
         <small class="text-muted">只显示 ResidentAuthorization 授权范围内的居民；姓名已脱敏</small>
     </div>

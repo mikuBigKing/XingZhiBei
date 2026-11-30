@@ -654,13 +654,16 @@ def _send_alert_email(user, title, message, settings, force=False):
     if 'console' in backend.lower():
         _warn_console_backend_once(backend)
         return False, 'disabled_console_backend'
+    if not user.email:
+        # 空收件人时 send_mail 返回 0 且不抛错，绝不能记成已发送（假成功）
+        return False, 'no_email'
     try:
         from django.core.mail import send_mail
         send_mail(
             subject=f'[溯光守律预警] {title}',
             message=message,
             from_email=None,  # 使用 DEFAULT_FROM_EMAIL
-            recipient_list=[user.email] if user.email else [],
+            recipient_list=[user.email],
             fail_silently=False,
         )
         return True, 'sent'

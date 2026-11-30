@@ -1,0 +1,19 @@
+[Unit]
+Description=溯光守律 · 血糖 3 小时预测批量计算（单次）
+Documentation=file:///srv/manbing/releases/current/README.md
+After=network-online.target manbing-django.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=manbing
+Group=manbing
+WorkingDirectory=/srv/manbing/releases/current/all
+# .env 里是 DJANGO_DEBUG / DJANGO_SECRET_KEY / DJANGO_FIELD_ENCRYPTION_KEY 等。
+# 注意：不要用本地文件覆盖服务器的 shared/.env（密钥一旦变，历史密文永久解不开）。
+EnvironmentFile=/srv/manbing/shared/.env
+Environment=PYTHONUNBUFFERED=1
+# 首次加载 sklearn 权重约 1~2 秒；TimeoutStartSec 留足批量余量。
+ExecStart=/srv/manbing/venv/bin/python manage.py run_glucose_forecast --json
+TimeoutStartSec=180
+Nice=10

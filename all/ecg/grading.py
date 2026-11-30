@@ -194,11 +194,14 @@ def merge_config(config=None, validate=False):
 # 定级（无迟滞）
 # --------------------------------------------------------------------------
 def decide_level(p30=None, cha=None, profile=None, red_flags=None, weak_evidence=None,
-                 recent_event=False, config=None, ecg_conclusion=None):
+                 recent_event=False, config=None, ecg_conclusion=None,
+                 evidence_level=None):
     """按文档规则给出「建议等级」，不做迟滞（迟滞在 transition 里）。
 
     p30: 未来 30 分钟房颤概率；None 表示「无血糖数据」，此时不再默认低风险，
          而是按 p30_missing_level（默认 medium）保守处理。
+    evidence_level: p30 的证据强度（strong/weak/insufficient）；insufficient 表示
+         模型输入严重缺失、概率不可采信，同样不能落低风险（避免漏警）。
     cha: CHA2DS2-VA 评分；None 时由 profile 计算（旧调用方仍可传 {'p30': x}）。
     red_flags: 症状代码列表（RED_FLAGS 的键）
     ecg_conclusion: 'suspected_af' / 'normal' / 'inconclusive' / None
@@ -248,9 +251,10 @@ def decide_level(p30=None, cha=None, profile=None, red_flags=None, weak_evidence
             reasons.append('CHA2DS2-VA=1–2 且糖尿病病程长 / 血糖控制差')
             rules_fired.append('cha_with_diabetes_burden')
             level = LEVEL_MEDIUM
-        if not rules_fired and p30 is None:
-            # 没有任何血糖数据可算 p30：证据不足时不能落低风险，否则会漏警
-            reasons.append('p30 缺失（无血糖数据），证据不足按中风险保守处理')
+        insufficient = (evidence_level == 'insufficient')
+        if not rules_fired and (p30 is None or insufficient):
+            # 无血糖数据 / 证据强度不足时不能落低风险，否则会漏警
+            reasons.append('p30 缺失或证据不足（无血糖数据），按中风险保守处理')
             rules_fired.append('p30_missing')
             level = config.get('p30_missing_level', LEVEL_MEDIUM)
         elif not rules_fired and p30 < config['p30_medium'] and cha <= 1 and not recent_event:
@@ -302,6 +306,8 @@ def next_check_at(level, now, config=None, last_check=None):
     if level == LEVEL_MEDIUM:
         min_gap = timedelta(hours=config['medium_min_interval_hours'])
         if last_check is None:
+            # 首次进入中风险立即提醒做第一次检查（契约见 tests/test_risk_flow.py），
+            # 4 小时最小间隔只约束之后两次检查之间。
             return now
         return max(now, last_check + min_gap)
     return now + timedelta(days=config['low_interval_days'])
