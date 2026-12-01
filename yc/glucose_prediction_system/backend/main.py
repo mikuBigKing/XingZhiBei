@@ -22,7 +22,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Depends, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 # ============================================================
@@ -472,6 +472,7 @@ def predict(user=Depends(require_user)):
 import risk_core  # noqa: E402
 import glucose_forecast_core as gfc  # noqa: E402  （血糖 3 小时预测业务层）
 from ecg import signal as ecg_signal  # noqa: E402
+import assistant_core  # noqa: E402  （AI 助手：系统问答 + 本地知识库兜底）
 
 
 def _device_or_session_user(request: Request, scope: str = "ecg:upload"):
@@ -978,6 +979,117 @@ def glucose_series(data: GlucoseSeriesInput, request: Request):
     result.setdefault("disclaimer", DISCLAIMER)
     status_code = 200 if result.get("status") == "success" else 400
     return JSONResponse(status_code=status_code, content=result)
+
+# ============================================================
+# AI 助手（系统问答）
+#
+# 设计：
+#   - 业务逻辑在 assistant_core.py：系统知识 + 服务端用户上下文 + 流式大模型；
+#   - 默认返回 SSE：data:{"type":"start"} / {"type":"delta","text":...} / {"type":"done"}，
+#     大模型未配置时自动走本地知识库，仍用同一协议，前端只需一套解析；
+#   - stream=false 时返回一次性 JSON，便于脚本联调与降级；
+#   - 只读上下文（风险/血糖/心电摘要），不写任何健康数据。
+# ============================================================
+class AssistantMessage(BaseModel):
+    role: str = Field(max_length=16)
+    content: str = Field(max_length=2000)
+
+
+class AssistantChatInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    messages: list[AssistantMessage] = Field(min_length=1, max_length=10)
+    page: str = Field(default="", max_length=64)
+    # false = 一次性 JSON（便于联调/降级），默认流式
+    stream: bool = True
+
+
+def _assistant_last_question(history):
+    for item in reversed(history):
+        if item.get("role") == "user" and (item.get("content") or "").strip():
+            return item["content"]
+    return ""
+
+
+@app.get("/api/assistant/status")
+def assistant_status(request: Request):
+    """助手能力状态：是否已配置大模型、模型名、可提问的建议、限流阈值。"""
+    require_user(request)
+    _reset_db_connections()
+    payload = dict(assistant_core.status())
+    payload["disclaimer"] = DISCLAIMER
+    return payload
+
+
+@app.post("/api/assistant/chat")
+def assistant_chat(data: AssistantChatInput, request: Request):
+    user = require_user(request)
+    _reset_db_connections()
+
+    history = [{"role": m.role, "content": m.content} for m in data.messages]
+    question = _assistant_last_question(history)
+    if not question:
+        raise HTTPException(status_code=400, detail="请先输入你的问题")
+    if not assistant_core.consume_quota(user.id):
+        raise HTTPException(status_code=429, detail="提问过于频繁，请稍后再试")
+
+    ctx = assistant_core.user_context(user, page=data.page)
+    try:
+        messages = assistant_core.build_messages(ctx, history, page=data.page)
+    except assistant_core.AssistantError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    configured = assistant_core.llm_configured()
+    mode = "llm" if configured else "kb"
+
+    # ── 非流式：一次性返回 ─────────────────────────────────────────
+    if not data.stream:
+        if not configured:
+            answer = assistant_core.kb_reply(question) or assistant_core.kb_fallback()
+            return {"status": "success", "mode": "kb", "answer": answer,
+                    "model": "", "disclaimer": DISCLAIMER}
+        try:
+            answer = "".join(assistant_core.stream_reply(messages))
+            return {"status": "success", "mode": "llm", "answer": answer,
+                    "model": assistant_core.model_name(), "disclaimer": DISCLAIMER}
+        except assistant_core.AssistantError as exc:
+            # 上游失败降级到知识库，但把原因作为 notice 返回，界面需提示
+            answer = assistant_core.kb_reply(question) or assistant_core.kb_fallback()
+            return {"status": "success", "mode": "kb", "answer": answer, "model": "",
+                    "notice": str(exc), "disclaimer": DISCLAIMER}
+
+    # ── 流式 SSE（默认）──────────────────────────────────────────
+    def _events():
+        yield assistant_core.sse({"type": "start", "mode": mode,
+                                  "model": assistant_core.model_name() if configured else ""})
+        if not configured:
+            answer = assistant_core.kb_reply(question) or assistant_core.kb_fallback()
+            yield assistant_core.sse({"type": "delta", "text": answer})
+            yield assistant_core.sse({"type": "done"})
+            return
+        emitted = False
+        try:
+            for chunk in assistant_core.stream_reply(messages):
+                emitted = True
+                yield assistant_core.sse({"type": "delta", "text": chunk})
+        except assistant_core.AssistantError as exc:
+            if not emitted:
+                fallback = assistant_core.kb_reply(question) or assistant_core.kb_fallback()
+                yield assistant_core.sse({"type": "delta", "text": fallback})
+            yield assistant_core.sse({"type": "error", "message": str(exc)})
+        except Exception:  # 生成器内异常必须自己收口，否则前端只会看到连接断开
+            logger.exception("助手流式回答异常")
+            yield assistant_core.sse({"type": "error", "message": "回答生成失败，请稍后重试"})
+        yield assistant_core.sse({"type": "done"})
+
+    return StreamingResponse(
+        _events(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",   # nginx 不要缓冲，否则首字延迟到整段结束
+            "Connection": "keep-alive",
+        },
+    )
 
 # ============================================================
 # 启动

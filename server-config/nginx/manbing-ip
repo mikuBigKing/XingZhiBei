@@ -110,6 +110,24 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 60s;
     }
+
+    # AI 助手（悬浮球）：FastAPI 路由同样自带 /api 前缀，必须保留完整 URI；
+    # 聊天走 SSE 流式返回，必须关闭代理缓冲，否则前端只能在结束时一次性收到全文。
+    location ~ ^/api/assistant/ {
+        limit_req zone=api_rate burst=10 nodelay;
+        proxy_pass http://glucose_api;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        gzip off;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
     # 30 分钟房颤/复核接口：FastAPI 路由自带 /api 前缀，必须保留完整 URI。
     # 注意不能写成 proxy_pass http://glucose_api/;（尾斜杠会剥掉 /api，上游收到 /risk/current 而 404）。
     location ~ ^/api/(ecg|risk|recheck|org)/ {
